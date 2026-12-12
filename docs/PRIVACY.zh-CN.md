@@ -8,6 +8,8 @@ Codex Quota Pet 是本机运行的 macOS 工具，不包含分析 SDK、广告 S
 - 只读监听 `~/.codex/sessions` 中 Codex 自己写入的任务状态和 `token_count` 用量元数据，以显示任务数量并实时汇总当天 Token 总量；
 - 在本机偏好设置中保存代理配置、刷新间隔、窗口行为和 Codex 可执行文件路径。
 
+应用在 `~/Library/Caches/CodexQuotaPet` 保存会话、轮次与待处理调用的标识、任务状态、文件元数据、哈希和用量统计。退出应用后可删除该目录。含认证信息的代理地址保存在钥匙串的 `CodexQuotaPet.proxy` 项中。清除偏好设置前，可改用无凭据的代理地址并应用，或在“钥匙串访问”中删除对应项目。
+
 ## 应用不会做的事情
 
 - 不读取、复制、保存或记录 ChatGPT/Codex 认证令牌；

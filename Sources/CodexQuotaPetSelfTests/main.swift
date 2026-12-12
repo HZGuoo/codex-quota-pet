@@ -100,6 +100,15 @@ struct CodexQuotaPetSelfTests {
         passed += 1
 
         try run("proxy environment") {
+            var draft = AppSettings.defaults
+            draft.proxyURL = "http://user:password@localhost:9000"
+            draft.proxyMode = .http
+            var latest = AppSettings.defaults
+            latest.compactQuotaDisplayMode = .weekly
+            let merged = draft.mergingChanges(since: .defaults, into: latest)
+            try expect(merged.compactQuotaDisplayMode == .weekly, "preserve external menu changes")
+            try expect(merged.proxyURL == draft.proxyURL, "preserve edited proxy")
+            try expect(merged.proxySummary == "http://localhost:9000", "hide proxy credentials")
             let http = AppSettings(proxyMode: .http, proxyURL: "http://127.0.0.1:10808")
             let httpEnvironment = try ProxyEnvironment.make(
                 base: ["PATH": "/bin", "HTTPS_PROXY": "http://old:1"],
@@ -230,6 +239,9 @@ struct CodexQuotaPetSelfTests {
             _ = CodexRolloutEventParser.parse(line: Data(#"{"timestamp":"2026-08-15T01:00:01.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1"}}"#.utf8), state: &state)
             _ = CodexRolloutEventParser.parse(line: Data(#"{"timestamp":"2026-08-15T01:00:02.000Z","type":"event_msg","payload":{"type":"user_message","message":"修复通知功能\n请补测试"}}"#.utf8), state: &state)
             try expect(state.isTurnActive, "task should be marked active after task_started")
+            let late = Data(#"{"type":"event_msg","payload":{"type":"task_complete","turn_id":"previous"}}"#.utf8)
+            let stale = CodexRolloutEventParser.parse(line: late, state: &state)
+            try expect(stale.isEmpty && state.isTurnActive, "late completion must not stop a new turn")
 
             let inputLine = Data(#"{"timestamp":"2026-08-15T01:00:03.000Z","type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"input-1","arguments":"{\"questions\":[{\"question\":\"请选择发布方式\"}]}","internal_chat_message_metadata_passthrough":{"turn_id":"turn-1"}}}"#.utf8)
             let inputEvent = CodexRolloutEventParser.parse(line: inputLine, state: &state).first
@@ -289,7 +301,12 @@ struct CodexQuotaPetSelfTests {
             let idle = CodexAppServerTaskEventParser.statusUpdate(
                 CodexNotification(method: "thread/status/changed", params: idleParams)
             )
-            try expect(idle?.state == nil, "idle app-server thread should be removed")
+            try expect(idle != nil && idle?.state == nil && idle?.turnID == nil, "idle may omit turn identity")
+            let identified = Data(#"{"threadId":"thread-2","turnId":"turn-a","status":{"type":"idle"}}"#.utf8)
+            let update = CodexAppServerTaskEventParser.statusUpdate(
+                CodexNotification(method: "thread/status/changed", params: identified)
+            )
+            try expect(update?.turnID == "turn-a", "preserve turn identity for late idle events")
         }
         passed += 1
 
@@ -315,6 +332,50 @@ struct CodexQuotaPetSelfTests {
                 afterCompletion.byThreadID["thread-2"] == nil,
                 "authoritative inactive state should suppress stale rollout activity"
             )
+        }
+        passed += 1
+
+        try run("retry only temporary server errors") {
+            try expect(CodexAppServerError.serverError(code: 503, message: "").isTransientServerError,
+                       "retry temporary outage")
+            for code in [401, 403, 429, -32602] {
+                try expect(!CodexAppServerError.serverError(code: code, message: "timeout").isTransientServerError,
+                           "avoid automatic retries for non-transient errors")
+            }
+        }
+        passed += 1
+
+        try await runAsync("restore active checkpoints and consume a split log line") {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let cache = directory.appendingPathComponent("checkpoint.json")
+            let log = directory.appendingPathComponent("rollout.jsonl")
+            let initial = """
+            {"type":"session_meta","payload":{"id":"checkpoint-thread"}}
+            {"type":"event_msg","payload":{"type":"task_started","turn_id":"checkpoint-turn"}}
+            {"type":"event_msg","payload":{"type":"user_message","message":"private prompt sample"}}
+            {"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"choice"}}
+            {"type":"response_item","payload":{
+            """
+            try initial.write(to: log, atomically: true, encoding: .utf8)
+            let first = CodexRolloutTaskMonitor(sessionsURL: directory, checkpointURL: cache)
+            await first.start()
+            await first.stop()
+            let metadata = try String(contentsOf: cache, encoding: .utf8)
+            try expect(!metadata.contains("private prompt sample"), "do not persist prompt text")
+            try expect(metadata.contains("checkpoint-turn") && metadata.contains("choice"), "cache active task")
+            let handle = try FileHandle(forWritingTo: log)
+            try handle.seekToEnd()
+            try handle.write(contentsOf: Data((#""type":"function_call_output","call_id":"choice"}}"# + "\n").utf8))
+            try handle.close()
+            let second = CodexRolloutTaskMonitor(sessionsURL: directory, checkpointURL: cache)
+            await second.start()
+            var iterator = second.threadStatusUpdates.makeAsyncIterator()
+            let snapshot = await iterator.next()
+            await second.stop()
+            try expect(snapshot?.byThreadID["checkpoint-thread"] == .running, "resume after split response")
+            try expect(snapshot?.turnIDs["checkpoint-thread"] == "checkpoint-turn", "restore active turn")
         }
         passed += 1
 

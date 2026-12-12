@@ -44,14 +44,19 @@ public enum CodexLocalTokenUsageParser {
     public static func parse(line: Data) -> CodexLocalTokenUsageEvent? {
         guard line.range(of: marker) != nil,
               let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-              object["type"] as? String == "event_msg",
+              object["type"] as? String == "event_msg" else { return nil }
+        return parse(object: object)
+    }
+
+    static func parse(object: [String: Any]) -> CodexLocalTokenUsageEvent? {
+        guard object["type"] as? String == "event_msg",
               let payload = object["payload"] as? [String: Any],
               payload["type"] as? String == "token_count",
               let info = payload["info"] as? [String: Any],
               let cumulative = info["total_token_usage"] as? [String: Any],
               let last = info["last_token_usage"] as? [String: Any],
               let timestamp = object["timestamp"] as? String,
-              let occurredAt = parseTimestamp(timestamp)
+              let occurredAt = RolloutTimestamp.parse(timestamp)
         else {
             return nil
         }
@@ -84,12 +89,7 @@ public enum CodexLocalTokenUsageParser {
         return 0
     }
 
-    private static func parseTimestamp(_ value: String) -> Date? {
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: value) { return date }
-        return ISO8601DateFormatter().date(from: value)
-    }
+
 }
 
 public struct CodexDailyTokenUsage: Codable, Sendable, Equatable, Identifiable {

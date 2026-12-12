@@ -200,7 +200,7 @@ struct MenuBarView: View {
     }
 
     private var proxySummary: String {
-        store.settings.proxyMode == .disabled ? "直连" : store.settings.proxyURL
+        store.settings.proxySummary
     }
 
     private var statusColor: Color {

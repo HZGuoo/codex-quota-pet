@@ -6,7 +6,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         TaskNotificationService.shared.configure()
         QuotaStore.shared.start()
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake),
+            name: NSWorkspace.didWakeNotification, object: nil)
         PetPanelController.shared.start(store: .shared)
+    }
+
+    @objc private func didWake(_ notification: Notification) {
+        QuotaStore.shared.wake()
     }
 
     func applicationWillTerminate(_ notification: Notification) {

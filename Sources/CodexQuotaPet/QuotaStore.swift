@@ -3,6 +3,27 @@ import Foundation
 import ServiceManagement
 import CodexQuotaPetCore
 
+// Only the expanded card subscribes to token updates.
+@MainActor
+final class TokenDisplayStore: ObservableObject {
+    @Published private(set) var today: Int64?
+    @Published private(set) var cloud: [CodexDailyTokenUsage]?
+    @Published private(set) var unavailable = false
+
+    func updateToday(_ count: Int64?) {
+        if today != count { today = count }
+    }
+
+    func updateCloud(_ days: [CodexDailyTokenUsage]?) {
+        if cloud != days { cloud = days }
+        if unavailable { unavailable = false }
+    }
+
+    func markUnavailable() {
+        if !unavailable { unavailable = true }
+    }
+}
+
 @MainActor
 final class QuotaStore: ObservableObject {
     static let shared = QuotaStore()
@@ -12,10 +33,7 @@ final class QuotaStore: ObservableObject {
     @Published private(set) var isRefreshing = false
     @Published private(set) var settingsMessage: String?
     @Published private(set) var taskStatus = CodexTaskStatusSummary.zero
-    @Published private(set) var tokenUsage = CodexTokenUsageSnapshot.empty
-    @Published private(set) var tokenUsageUnavailable = false
-    @Published private(set) var localTodayTokenUsage = CodexTokenUsage.zero
-    @Published private(set) var localTodayTokenUsageInitialized = false
+    let tokens = TokenDisplayStore()
 
     private let client = CodexAppServerClient()
     private let taskMonitor = CodexRolloutTaskMonitor()
@@ -28,10 +46,15 @@ final class QuotaStore: ObservableObject {
     private var taskEventTask: Task<Void, Never>?
     private var taskStatusTask: Task<Void, Never>?
     private var localTokenUsageTask: Task<Void, Never>?
-    private var backgroundDataRefreshTask: Task<Void, Never>?
-    private var backgroundDataRefreshGeneration = 0
+    private var inventoryTask: Task<Void, Never>?
+    private var cloudTask: Task<Void, Never>?
+    private var connectionGeneration = 0
+    private var restartPending = false
     private var reconnectAttempt = 0
-    private var lastTaskInventoryAttemptAt = Date.distantPast
+    private var inventoryChanges: Set<String> = []
+    private var inventoryInFlight = false
+    private var lastFullInventory = Date.distantPast
+    private var credentialUnavailable = false
     private var seenTaskEvents: [String: Date] = [:]
     private var rolloutTaskStatus = CodexTaskStatusSnapshot.empty
     private var appServerTaskStatus: [String: CodexTaskLiveState] = [:]
@@ -41,7 +64,7 @@ final class QuotaStore: ObservableObject {
     private static let legacyDefaultsSuite = "com.local.CodexQuotaPet"
     private static let panelFrameKey = "NSWindow Frame CodexQuotaPet.panelFrame"
     private static let reconnectDelays: [UInt64] = [1, 2, 5, 15, 30]
-    private static let taskInventoryRefreshInterval: TimeInterval = 5 * 60
+    private static let taskInventoryRefreshInterval: Duration = .seconds(300)
     private static let timeoutRetryDelay: Duration = .milliseconds(750)
     private static let syncTimeFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -55,6 +78,15 @@ final class QuotaStore: ObservableObject {
         var loaded = Self.loadSettings().normalized
         loaded.launchAtLogin = SMAppService.mainApp.status == .enabled
         settings = loaded
+        do {
+            settings = try ProxySettingsStorage.restore(loaded)
+            if loaded.proxyURL.contains("@") {
+                try ProxySettingsStorage.save(settings, key: Self.settingsKey)
+            }
+        } catch {
+            credentialUnavailable = loaded.proxyURL.isEmpty
+            settingsMessage = error.localizedDescription
+        }
     }
 
     var snapshot: QuotaSnapshot? { state.snapshot }
@@ -106,9 +138,13 @@ final class QuotaStore: ObservableObject {
             guard let self else { return }
             for await status in taskMonitor.threadStatusUpdates {
                 guard !Task.isCancelled else { return }
-                // A new local turn supersedes an earlier idle inventory entry.
-                for id in status.byThreadID.keys where self.rolloutTaskStatus.byThreadID[id] == nil {
+                let old = self.rolloutTaskStatus
+                for id in Set(old.byThreadID.keys).union(status.byThreadID.keys) {
+                    guard old.byThreadID[id] != status.byThreadID[id] || old.turnIDs[id] != status.turnIDs[id]
+                            || old.updatedAt[id] != status.updatedAt[id] else { continue }
+                    if self.inventoryInFlight { self.inventoryChanges.insert(id) }
                     self.appServerInactiveThreadIDs.remove(id)
+                    self.appServerTaskStatus.removeValue(forKey: id)
                 }
                 self.rolloutTaskStatus = status
                 self.publishMergedTaskStatus()
@@ -118,8 +154,7 @@ final class QuotaStore: ObservableObject {
             guard let self else { return }
             for await usage in taskMonitor.localTodayTokenUsageUpdates {
                 guard !Task.isCancelled else { return }
-                self.localTodayTokenUsage = usage
-                self.localTodayTokenUsageInitialized = true
+                self.tokens.updateToday(usage.totalTokens)
             }
         }
         Task { await taskMonitor.start() }
@@ -142,11 +177,8 @@ final class QuotaStore: ObservableObject {
         appServerTaskStatus.removeAll()
         appServerInactiveThreadIDs.removeAll()
         taskStatus = .zero
-        tokenUsage = .empty
-        tokenUsageUnavailable = false
-        localTodayTokenUsage = .zero
-        localTodayTokenUsageInitialized = false
-        lastTaskInventoryAttemptAt = .distantPast
+        tokens.updateCloud(nil)
+        tokens.updateToday(nil)
         Task { await client.stop() }
         Task { await taskMonitor.stop() }
     }
@@ -165,6 +197,16 @@ final class QuotaStore: ObservableObject {
         }
 
         let old = settings
+        guard !credentialUnavailable || !normalized.proxyURL.isEmpty else {
+            settingsMessage = "请重新输入代理地址以恢复保存。"
+            return
+        }
+        do {
+            try ProxySettingsStorage.save(normalized, key: Self.settingsKey)
+        } catch {
+            settingsMessage = error.localizedDescription
+            return
+        }
         do {
             if old.launchAtLogin != normalized.launchAtLogin {
                 if normalized.launchAtLogin {
@@ -174,41 +216,53 @@ final class QuotaStore: ObservableObject {
                 }
             }
         } catch {
+            try? ProxySettingsStorage.save(old, key: Self.settingsKey)
             settingsMessage = "登录启动设置失败：\(error.localizedDescription)"
             return
         }
 
-        settings = normalized
-        Self.saveSettings(normalized)
+        if settings != normalized { settings = normalized }
+        credentialUnavailable = false
         settingsMessage = "设置已保存"
 
         if old.taskNotificationsEnabled != normalized.taskNotificationsEnabled {
             updateTaskMonitoring()
         }
 
-        if old.refreshIntervalSeconds != normalized.refreshIntervalSeconds {
-            restartPolling()
-            refresh()
-        }
+        let intervalChanged = old.refreshIntervalSeconds != normalized.refreshIntervalSeconds
+        if intervalChanged { restartPolling() }
 
         let connectionChanged = old.proxyMode != normalized.proxyMode
             || old.proxyURL != normalized.proxyURL
             || old.allowDirectFallback != normalized.allowDirectFallback
             || old.customCodexPath != normalized.customCodexPath
         if connectionChanged {
+            restartPending = true
             connected = false
             reconnectAttempt = 0
+            reconnectTask?.cancel()
+            reconnectTask = nil
             cancelBackgroundDataRefresh()
-            lastTaskInventoryAttemptAt = .distantPast
             clearAppServerTaskStatus()
-            tokenUsage = .empty
-            tokenUsageUnavailable = false
-            Task { [weak self] in
-                guard let self else { return }
-                await client.stop()
-                await connectAndRefresh()
+            tokens.updateCloud(nil)
+            if isRefreshing {
+                Task { [weak self] in
+                    guard let self, self.restartPending else { return }
+                    await self.client.stop()
+                }
+            } else {
+                refresh()
             }
+        } else if intervalChanged {
+            refresh()
         }
+    }
+
+    func wake() {
+        Task { await taskMonitor.scanNow() }
+        cancelBackgroundDataRefresh()
+        if connected { scheduleBackgroundDataRefresh() }
+        refresh()
     }
 
     func mutateSettings(_ mutation: (inout AppSettings) -> Void) {
@@ -237,8 +291,15 @@ final class QuotaStore: ObservableObject {
     private func connectAndRefresh() async {
         guard started, !isRefreshing else { return }
         isRefreshing = true
-        defer { isRefreshing = false }
-
+        defer {
+            isRefreshing = false
+            if restartPending && started { refresh() }
+        }
+        if restartPending {
+            restartPending = false
+            await client.stop()
+            guard !restartPending else { return }
+        }
         do {
             if !(await client.isRunning) {
                 connected = false
@@ -246,91 +307,120 @@ final class QuotaStore: ObservableObject {
                 try await client.start(settings: settings)
             }
             if !connected {
-                let account = try await withSingleTimeoutRetry {
-                    try await client.readAccount()
-                }
+                let account = try await withSingleReadRetry { try await client.readAccount() }
                 try Self.validateAccount(account)
+                guard !restartPending else { return }
                 connected = true
             }
-
-            let snapshot = try await withSingleTimeoutRetry {
-                try await client.readRateLimits()
-            }
+            scheduleBackgroundDataRefresh()
+            let snapshot = try await withSingleReadRetry { try await client.readRateLimits() }
+            guard !restartPending else { return }
             state = .current(snapshot)
             reconnectAttempt = 0
             reconnectTask?.cancel()
             reconnectTask = nil
-            scheduleBackgroundDataRefresh()
         } catch is CancellationError {
             return
         } catch {
-            connected = await client.isRunning
+            guard !restartPending, started else { return }
             markFailure(error.localizedDescription)
-            if !connected { scheduleReconnect() }
+            if error is QuotaStoreError {
+                connected = false
+                cancelBackgroundDataRefresh()
+                return
+            }
+            if let failure = error as? CodexAppServerError {
+                switch failure {
+                case .requestTimedOut, .writeFailed, .invalidMessage:
+                    await client.stop()
+                case .serverError where failure.isTransientServerError:
+                    if reconnectAttempt < Self.reconnectDelays.count { scheduleReconnect() }
+                    return
+                default: break
+                }
+            }
+            if !(await client.isRunning) {
+                connected = false
+                cancelBackgroundDataRefresh()
+                clearAppServerTaskStatus()
+                scheduleReconnect()
+            }
         }
     }
 
     private func scheduleBackgroundDataRefresh() {
-        guard started, backgroundDataRefreshTask == nil else { return }
-        backgroundDataRefreshGeneration += 1
-        let refreshGeneration = backgroundDataRefreshGeneration
-        backgroundDataRefreshTask = Task { [weak self] in
-            guard let self else { return }
-            defer {
-                if self.backgroundDataRefreshGeneration == refreshGeneration {
-                    self.backgroundDataRefreshTask = nil
+        guard started, connected, !restartPending else { return }
+        let generation = connectionGeneration
+        if inventoryTask == nil {
+            inventoryTask = Task { [weak self] in
+                while let self, !Task.isCancelled, generation == self.connectionGeneration {
+                    let success = await self.refreshTaskInventory(generation)
+                    try? await Task.sleep(for: success ? Self.taskInventoryRefreshInterval : .seconds(60))
                 }
             }
-            await self.refreshCloudTokenUsage()
-            guard !Task.isCancelled else { return }
-            await self.refreshTaskInventoryIfNeeded()
+        }
+        if cloudTask == nil {
+            cloudTask = Task { [weak self] in
+                while let self, !Task.isCancelled, generation == self.connectionGeneration {
+                    do {
+                        let usage = try await self.withSingleReadRetry { try await self.client.readAccountTokenUsage() }
+                        guard generation == self.connectionGeneration, !Task.isCancelled else { return }
+                        self.tokens.updateCloud(usage.days)
+                    } catch {
+                        guard generation == self.connectionGeneration, !Task.isCancelled else { return }
+                        self.tokens.markUnavailable()
+                    }
+                    try? await Task.sleep(for: self.tokens.unavailable ? .seconds(60) : .seconds(600))
+                }
+            }
         }
     }
 
     private func cancelBackgroundDataRefresh() {
-        backgroundDataRefreshGeneration += 1
-        backgroundDataRefreshTask?.cancel()
-        backgroundDataRefreshTask = nil
+        connectionGeneration += 1
+        lastFullInventory = .distantPast
+        inventoryTask?.cancel()
+        inventoryTask = nil
+        cloudTask?.cancel()
+        cloudTask = nil
+        inventoryInFlight = false
+        inventoryChanges.removeAll()
     }
 
-    private func refreshCloudTokenUsage() async {
+    private func refreshTaskInventory(_ generation: Int) async -> Bool {
+        inventoryInFlight = true
+        inventoryChanges.removeAll()
+        defer {
+            if generation == connectionGeneration { inventoryInFlight = false }
+        }
         do {
-            tokenUsage = try await withSingleTimeoutRetry {
-                try await client.readAccountTokenUsage()
+            let recentOnly = Date().timeIntervalSince(lastFullInventory) < 1800
+            let inventory = try await withSingleReadRetry {
+                try await client.readThreadStatusInventory(recentOnly: recentOnly)
             }
-            tokenUsageUnavailable = false
-        } catch is CancellationError {
-            return
+            guard generation == connectionGeneration, !Task.isCancelled else { return false }
+            if !recentOnly { lastFullInventory = Date() }
+            applyAppServerTaskStatusInventory(inventory, recentOnly: recentOnly)
+            return true
         } catch {
-            tokenUsageUnavailable = true
+            return false
         }
     }
 
-    private func refreshTaskInventoryIfNeeded() async {
-        let now = Date()
-        guard now.timeIntervalSince(lastTaskInventoryAttemptAt)
-                >= Self.taskInventoryRefreshInterval else { return }
-        lastTaskInventoryAttemptAt = now
-        do {
-            let inventory = try await withSingleTimeoutRetry {
-                try await client.readThreadStatusInventory()
-            }
-            applyAppServerTaskStatusInventory(inventory)
-        } catch is CancellationError {
-            return
-        } catch {
-            // Rollout monitoring and App Server notifications remain active as fallbacks.
-        }
-    }
-
-    private func withSingleTimeoutRetry<T: Sendable>(
+    private func withSingleReadRetry<T: Sendable>(
         _ operation: @MainActor @Sendable () async throws -> T
     ) async throws -> T {
         do {
             return try await operation()
         } catch let error as CodexAppServerError {
-            guard case .requestTimedOut = error else { throw error }
-            try await Task.sleep(for: Self.timeoutRetryDelay)
+            if case .requestTimedOut = error {
+                try await Task.sleep(for: Self.timeoutRetryDelay)
+            } else if error.isTransientServerError {
+                try await Task.sleep(for: .seconds(2))
+            } else {
+                throw error
+            }
+            guard started, !restartPending else { throw CancellationError() }
             return try await operation()
         }
     }
@@ -349,15 +439,18 @@ final class QuotaStore: ObservableObject {
             if let statusUpdate = CodexAppServerTaskEventParser.statusUpdate(notification) {
                 applyAppServerTaskStatus(statusUpdate)
             }
-            if let taskEvent = CodexAppServerTaskEventParser.parse(notification) {
+            if var taskEvent = CodexAppServerTaskEventParser.parse(notification) {
+                if taskEvent.turnID == nil, let turn = rolloutTaskStatus.turnIDs[taskEvent.threadID] {
+                    taskEvent = CodexTaskEvent(kind: taskEvent.kind, threadID: taskEvent.threadID,
+                        turnID: turn, title: taskEvent.title, detail: taskEvent.detail, occurredAt: taskEvent.occurredAt)
+                }
                 handleTaskEvent(taskEvent)
             }
         case let .terminated(message):
             connected = false
             cancelBackgroundDataRefresh()
-            lastTaskInventoryAttemptAt = .distantPast
             clearAppServerTaskStatus()
-            tokenUsageUnavailable = true
+            tokens.markUnavailable()
             markFailure(message ?? "Codex app-server 已退出")
             scheduleReconnect()
         }
@@ -373,7 +466,8 @@ final class QuotaStore: ObservableObject {
 
     private func handleTaskEvent(_ event: CodexTaskEvent) {
         guard settings.taskNotificationsEnabled, shouldNotify(event.kind) else { return }
-        guard seenTaskEvents[event.dedupeKey] == nil else { return }
+        if let last = seenTaskEvents[event.dedupeKey],
+           event.turnID != nil || Date().timeIntervalSince(last) < 5 { return }
         seenTaskEvents[event.dedupeKey] = Date()
         if seenTaskEvents.count > 500 {
             let oldestKeys = seenTaskEvents
@@ -389,6 +483,22 @@ final class QuotaStore: ObservableObject {
     }
 
     private func applyAppServerTaskStatus(_ update: CodexThreadTaskStatusUpdate) {
+        if let turn = update.turnID, let local = rolloutTaskStatus.turnIDs[update.threadID],
+           turn != local { return }
+        if update.state == nil, rolloutTaskStatus.byThreadID[update.threadID] != nil {
+            // An unversioned idle signal cannot establish which local turn ended.
+            // Drop any server overlay and wait for the log or a dated inventory.
+            guard let turn = update.turnID else {
+                if !appServerInactiveThreadIDs.contains(update.threadID) {
+                    if inventoryInFlight { inventoryChanges.insert(update.threadID) }
+                    appServerTaskStatus.removeValue(forKey: update.threadID)
+                    publishMergedTaskStatus()
+                }
+                return
+            }
+            guard turn == rolloutTaskStatus.turnIDs[update.threadID] else { return }
+        }
+        if inventoryInFlight { inventoryChanges.insert(update.threadID) }
         if let state = update.state {
             appServerTaskStatus[update.threadID] = state
             appServerInactiveThreadIDs.remove(update.threadID)
@@ -399,9 +509,31 @@ final class QuotaStore: ObservableObject {
         publishMergedTaskStatus()
     }
 
-    private func applyAppServerTaskStatusInventory(_ inventory: CodexThreadTaskStatusInventory) {
-        appServerTaskStatus = inventory.activeByThreadID
-        appServerInactiveThreadIDs = inventory.inactiveThreadIDs
+    private func applyAppServerTaskStatusInventory(_ inventory: CodexThreadTaskStatusInventory, recentOnly: Bool) {
+        // A partial page says nothing about older threads. An older server record
+        // cannot terminate a newer local turn, even if both refer to the same thread.
+        var active = recentOnly ? appServerTaskStatus : [:]
+        var inactive = recentOnly ? appServerInactiveThreadIDs : []
+        for id in inventory.inactiveThreadIDs.union(inventory.activeByThreadID.keys) {
+            if let local = rolloutTaskStatus.updatedAt[id] {
+                if let remote = inventory.updatedAt[id] {
+                    // thread/list timestamps can be rounded down to whole seconds.
+                    guard remote > local else { continue }
+                } else if inventory.inactiveThreadIDs.contains(id) {
+                    continue
+                }
+            }
+            active[id] = inventory.activeByThreadID[id]
+            if inventory.inactiveThreadIDs.contains(id) { inactive.insert(id) }
+            else { inactive.remove(id) }
+        }
+        for id in inventoryChanges {
+            active[id] = appServerTaskStatus[id]
+            if appServerInactiveThreadIDs.contains(id) { inactive.insert(id) }
+            else { inactive.remove(id) }
+        }
+        appServerTaskStatus = active
+        appServerInactiveThreadIDs = inactive
         publishMergedTaskStatus()
     }
 
@@ -413,10 +545,11 @@ final class QuotaStore: ObservableObject {
     }
 
     private func publishMergedTaskStatus() {
-        taskStatus = rolloutTaskStatus.overlaying(
+        let summary = rolloutTaskStatus.overlaying(
             appServerTaskStatus,
             inactiveThreadIDs: appServerInactiveThreadIDs
         ).summary
+        if summary != taskStatus { taskStatus = summary }
     }
 
     private func shouldNotify(_ kind: CodexTaskEventKind) -> Bool {
@@ -435,11 +568,8 @@ final class QuotaStore: ObservableObject {
     }
 
     private func markFailure(_ message: String) {
-        if let snapshot = state.snapshot {
-            state = .stale(snapshot, message: message)
-        } else {
-            state = .error(message)
-        }
+        let next = state.snapshot.map { QuotaViewState.stale($0, message: message) } ?? .error(message)
+        if state != next { state = next }
     }
 
     private func scheduleReconnect() {
@@ -452,7 +582,6 @@ final class QuotaStore: ObservableObject {
             guard !Task.isCancelled, let self else { return }
             reconnectTask = nil
             await connectAndRefresh()
-            if !connected { scheduleReconnect() }
         }
     }
 
@@ -489,17 +618,12 @@ final class QuotaStore: ObservableObject {
             return .defaults
         }
 
-        UserDefaults.standard.set(data, forKey: settingsKey)
+        if !decoded.proxyURL.contains("@") { UserDefaults.standard.set(data, forKey: settingsKey) }
         if UserDefaults.standard.object(forKey: panelFrameKey) == nil,
            let legacyFrame = legacyDefaults.object(forKey: panelFrameKey) {
             UserDefaults.standard.set(legacyFrame, forKey: panelFrameKey)
         }
         return decoded
-    }
-
-    private static func saveSettings(_ settings: AppSettings) {
-        guard let data = try? JSONEncoder().encode(settings) else { return }
-        UserDefaults.standard.set(data, forKey: settingsKey)
     }
 }
 

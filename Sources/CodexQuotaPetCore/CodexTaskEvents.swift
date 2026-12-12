@@ -70,7 +70,13 @@ public enum CodexTaskLiveState: String, Codable, Sendable, Equatable {
 public struct CodexTaskStatusSnapshot: Sendable, Equatable {
     public var byThreadID: [String: CodexTaskLiveState]
 
-    public init(byThreadID: [String: CodexTaskLiveState] = [:]) {
+    public var turnIDs: [String: String]
+    public var updatedAt: [String: Date]
+
+    public init(byThreadID: [String: CodexTaskLiveState] = [:],
+                turnIDs: [String: String] = [:], updatedAt: [String: Date] = [:]) {
+        self.turnIDs = turnIDs
+        self.updatedAt = updatedAt
         self.byThreadID = byThreadID.filter { !$0.key.isEmpty }
     }
 
@@ -111,7 +117,10 @@ public struct CodexThreadTaskStatusUpdate: Sendable, Equatable {
     public let threadID: String
     public let state: CodexTaskLiveState?
 
-    public init(threadID: String, state: CodexTaskLiveState?) {
+    public let turnID: String?
+
+    public init(threadID: String, state: CodexTaskLiveState?, turnID: String? = nil) {
+        self.turnID = turnID
         self.threadID = threadID
         self.state = state
     }
@@ -119,15 +128,18 @@ public struct CodexThreadTaskStatusUpdate: Sendable, Equatable {
 
 public struct CodexThreadTaskStatusPage: Sendable, Equatable {
     public let activeByThreadID: [String: CodexTaskLiveState]
+    public let updatedAt: [String: Date]
     public let inactiveThreadIDs: Set<String>
     public let nextCursor: String?
 
     public init(
         activeByThreadID: [String: CodexTaskLiveState] = [:],
         inactiveThreadIDs: Set<String> = [],
+        updatedAt: [String: Date] = [:],
         nextCursor: String? = nil
     ) {
         self.activeByThreadID = activeByThreadID
+        self.updatedAt = updatedAt
         self.inactiveThreadIDs = inactiveThreadIDs
         self.nextCursor = nextCursor
     }
@@ -135,13 +147,16 @@ public struct CodexThreadTaskStatusPage: Sendable, Equatable {
 
 public struct CodexThreadTaskStatusInventory: Sendable, Equatable {
     public let activeByThreadID: [String: CodexTaskLiveState]
+    public let updatedAt: [String: Date]
     public let inactiveThreadIDs: Set<String>
 
     public init(
         activeByThreadID: [String: CodexTaskLiveState] = [:],
-        inactiveThreadIDs: Set<String> = []
+        inactiveThreadIDs: Set<String> = [],
+        updatedAt: [String: Date] = [:]
     ) {
         self.activeByThreadID = activeByThreadID
+        self.updatedAt = updatedAt
         self.inactiveThreadIDs = inactiveThreadIDs
     }
 
@@ -151,6 +166,7 @@ public struct CodexThreadTaskStatusInventory: Sendable, Equatable {
 public struct CodexRolloutParseState: Sendable, Equatable {
     public var threadID: String
     public var currentTurnID: String?
+    public var lastActivity: Date?
     public var currentTitle: String
     public var cwd: String?
     public var isSubagent: Bool
@@ -183,13 +199,17 @@ public struct CodexRolloutParseState: Sendable, Equatable {
 
 public enum CodexRolloutEventParser {
     public static func parse(line: Data, state: inout CodexRolloutParseState) -> [CodexTaskEvent] {
-        guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-              let type = object["type"] as? String,
+        guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return [] }
+        return parse(object: object, state: &state)
+    }
+
+    static func parse(object: [String: Any], state: inout CodexRolloutParseState) -> [CodexTaskEvent] {
+        guard let type = object["type"] as? String,
               let payload = object["payload"] as? [String: Any] else {
             return []
         }
 
-        let timestamp = parseTimestamp(object["timestamp"] as? String) ?? Date()
+        func timestamp() -> Date { RolloutTimestamp.parse(object["timestamp"] as? String) ?? Date() }
 
         if type == "session_meta" {
             if let id = payload["id"] as? String { state.threadID = id }
@@ -201,8 +221,15 @@ public enum CodexRolloutEventParser {
         }
 
         if type == "event_msg", let eventType = payload["type"] as? String {
+            if eventType == "task_complete" || eventType == "turn_aborted",
+               let id = payload["turn_id"] as? String, let current = state.currentTurnID,
+               current != id, state.isTurnActive { return [] }
+            if eventType == "task_started" || eventType == "task_complete" || eventType == "turn_aborted" {
+                state.lastActivity = timestamp()
+            }
             switch eventType {
             case "task_started":
+                state.currentTitle = "Codex 任务"
                 state.currentTurnID = payload["turn_id"] as? String
                 state.isTurnActive = true
                 state.waitingApprovalCallIDs.removeAll()
@@ -221,7 +248,7 @@ public enum CodexRolloutEventParser {
                     kind: .completed,
                     state: state,
                     turnID: turnID,
-                    timestamp: eventDate(payload, key: "completed_at") ?? timestamp
+                    timestamp: eventDate(payload, key: "completed_at") ?? timestamp()
                 )]
             case "turn_aborted":
                 state.isTurnActive = false
@@ -235,7 +262,7 @@ public enum CodexRolloutEventParser {
                     state: state,
                     turnID: payload["turn_id"] as? String ?? state.currentTurnID,
                     detail: reason,
-                    timestamp: eventDate(payload, key: "completed_at") ?? timestamp
+                    timestamp: eventDate(payload, key: "completed_at") ?? timestamp()
                 )]
             default:
                 break
@@ -265,7 +292,7 @@ public enum CodexRolloutEventParser {
                 state: state,
                 turnID: turnID,
                 detail: firstQuestion(from: payload["arguments"] as? String),
-                timestamp: timestamp
+                timestamp: timestamp()
             )]
         }
 
@@ -279,7 +306,7 @@ public enum CodexRolloutEventParser {
                     state: state,
                     turnID: turnID,
                     detail: callID.map { "approval-call:\($0)" },
-                    timestamp: timestamp
+                    timestamp: timestamp()
                 )]
             }
         }
@@ -325,14 +352,6 @@ public enum CodexRolloutEventParser {
         return nil
     }
 
-    private static func parseTimestamp(_ value: String?) -> Date? {
-        guard let value else { return nil }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: value) { return date }
-        return ISO8601DateFormatter().date(from: value)
-    }
-
     private static func firstQuestion(from arguments: String?) -> String? {
         guard let arguments,
               let data = arguments.data(using: .utf8),
@@ -374,6 +393,7 @@ public enum CodexAppServerTaskEventParser {
         var activeByThreadID: [String: CodexTaskLiveState] = [:]
         var inactiveThreadIDs: Set<String> = []
 
+        var updatedAt: [String: Date] = [:]
         for thread in threads {
             guard let threadID = thread["id"] as? String, !threadID.isEmpty else { continue }
             if let parentThreadID = thread["parentThreadId"] as? String,
@@ -383,6 +403,9 @@ public enum CodexAppServerTaskEventParser {
             guard let status = thread["status"] as? [String: Any],
                   let type = status["type"] as? String else { continue }
 
+            if let seconds = thread["updatedAt"] as? TimeInterval {
+                updatedAt[threadID] = Date(timeIntervalSince1970: seconds)
+            }
             if type == "active" {
                 let flags = status["activeFlags"] as? [String] ?? []
                 if flags.contains("waitingOnApproval") {
@@ -400,6 +423,7 @@ public enum CodexAppServerTaskEventParser {
         return CodexThreadTaskStatusPage(
             activeByThreadID: activeByThreadID,
             inactiveThreadIDs: inactiveThreadIDs,
+            updatedAt: updatedAt,
             nextCursor: result["nextCursor"] as? String
         )
     }
@@ -415,10 +439,11 @@ public enum CodexAppServerTaskEventParser {
             guard let threadID = params["threadId"] as? String,
                   let status = params["status"] as? [String: Any],
                   let type = status["type"] as? String else { return nil }
+            let turnID = (params["turnId"] as? String) ?? (status["turnId"] as? String)
             guard type == "active" else {
                 // A separate app-server may not have loaded a running desktop thread.
                 guard type == "idle" || type == "systemError" else { return nil }
-                return CodexThreadTaskStatusUpdate(threadID: threadID, state: nil)
+                return CodexThreadTaskStatusUpdate(threadID: threadID, state: nil, turnID: turnID)
             }
             let flags = status["activeFlags"] as? [String] ?? []
             let state: CodexTaskLiveState
@@ -429,13 +454,13 @@ public enum CodexAppServerTaskEventParser {
             } else {
                 state = .running
             }
-            return CodexThreadTaskStatusUpdate(threadID: threadID, state: state)
+            return CodexThreadTaskStatusUpdate(threadID: threadID, state: state, turnID: turnID)
         case "turn/completed":
             guard let turn = params["turn"] as? [String: Any],
                   let threadID = (params["threadId"] as? String) ?? (turn["threadId"] as? String) else {
                 return nil
             }
-            return CodexThreadTaskStatusUpdate(threadID: threadID, state: nil)
+            return CodexThreadTaskStatusUpdate(threadID: threadID, state: nil, turnID: turn["id"] as? String)
         default:
             return nil
         }
@@ -500,5 +525,15 @@ public enum CodexAppServerTaskEventParser {
             break
         }
         return nil
+    }
+}
+
+
+enum RolloutTimestamp {
+    private static let fractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let standard = Date.ISO8601FormatStyle()
+    static func parse(_ value: String?) -> Date? {
+        guard let value else { return nil }
+        return (try? fractional.parse(value)) ?? (try? standard.parse(value))
     }
 }

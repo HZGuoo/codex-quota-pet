@@ -13,7 +13,7 @@
   <a href="ROADMAP.md">路线图</a>
 </p>
 
-Codex Quota Pet 是开源 macOS 监控应用和可复用 Swift Package，用于查看 Codex 额度窗口、聚合 Token 用量和顶层任务状态。它只通过本机 `codex app-server` 和 Codex 会话文件中的必要元数据工作，不读取或保存认证 Token、提示词或回复正文。
+Codex Quota Pet 是开源 macOS 监控应用和可复用 Swift Package，用于查看 Codex 额度窗口、聚合 Token 用量和顶层任务状态。它通过本机 `codex app-server` 和本地会话日志获取数据。桌面端会在本机解析日志，并可能用提示词摘要作为通知标题。磁盘缓存仅包含会话、轮次与待处理调用的标识、任务状态、路径与断点哈希、文件元数据和用量统计，不保存提示词或回复正文。含账号密码的代理地址保存在 macOS 钥匙串中。
 
 可拖动的桌面额度球只是一个可选界面。同一个 `CodexQuotaPetCore` 核心库和 `codex-observe` 命令行工具也可以供其他本地工具与维护流程使用。
 

@@ -14,6 +14,14 @@ crash-reporting service, or project-owned backend.
 - Local preferences for proxy mode, refresh interval, window behavior, and the
   selected Codex executable path.
 
+Session monitoring can derive short notification titles from user messages.
+The app saves local checkpoints under `~/Library/Caches/CodexQuotaPet` including
+thread, turn and pending call IDs, activity state, file metadata, hashes and
+aggregate counts. To remove them, quit the app and delete that cache directory.
+Authenticated proxy URLs are stored in Keychain under `CodexQuotaPet.proxy`.
+Replace the URL with a credential-free address and apply before deleting preferences,
+or remove the corresponding item in Keychain Access.
+
 ## Data the project does not read or send
 
 - It does not read, copy, persist, or log ChatGPT or Codex authentication tokens.

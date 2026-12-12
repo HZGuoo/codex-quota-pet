@@ -51,6 +51,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 private struct SettingsView: View {
     @ObservedObject var store: QuotaStore
     @Environment(\.colorScheme) private var colorScheme
+    @State private var original: AppSettings
     @State private var draft: AppSettings
     @State private var proxyURLText: String
     @State private var refreshMinutesText: String
@@ -68,6 +69,7 @@ private struct SettingsView: View {
 
     init(store: QuotaStore) {
         self.store = store
+        _original = State(initialValue: store.settings)
         _draft = State(initialValue: store.settings)
         _proxyURLText = State(initialValue: store.settings.proxyURL)
         _refreshMinutesText = State(initialValue: String(store.settings.refreshIntervalMinutes))
@@ -91,7 +93,13 @@ private struct SettingsView: View {
                 HStack(spacing: 8) {
                     Text("代理地址")
                     Spacer()
-                    TextField("http://127.0.0.1:10808", text: $proxyURLText)
+                    Group {
+                        if proxyURLText.contains("@") {
+                            SecureField("代理地址", text: $proxyURLText)
+                        } else {
+                            TextField("http://127.0.0.1:10808", text: $proxyURLText)
+                        }
+                    }
                         .labelsHidden()
                         .settingsInputStyle(
                             isEditing: proxyIsEditing,
@@ -99,11 +107,6 @@ private struct SettingsView: View {
                         )
                         .frame(maxWidth: 340)
                         .focused($focusedInput, equals: .proxyURL)
-                        .onChange(of: proxyURLText) { value in
-                            draft.proxyURL = value
-                            proxyInputError = nil
-                        }
-                        .onChange(of: draft.proxyMode) { _ in proxyInputError = nil }
                         .onSubmit { finishProxyEditing() }
                         .disabled(draft.proxyMode == .disabled)
                         .accessibilityLabel("代理地址")
@@ -256,6 +259,19 @@ private struct SettingsView: View {
         }
         .frame(width: 520, height: 560)
         .tint(AuroraStyle.accent)
+        .onChange(of: proxyURLText) { value in
+            testMessage = nil
+            draft.proxyURL = value
+            proxyInputError = nil
+        }
+        .onChange(of: draft.proxyMode) { _ in
+            proxyInputError = nil
+            testMessage = nil
+        }
+        .onChange(of: store.settings) { latest in
+            draft = draft.mergingChanges(since: original, into: latest)
+            original = latest
+        }
         .onChange(of: focusedInput) { newValue in
             switch newValue {
             case .proxyURL:
@@ -384,7 +400,7 @@ private struct SettingsView: View {
     }
 
     private var hasDraftChanges: Bool {
-        draft.normalized != store.settings.normalized
+        draft.normalized != original.normalized
     }
 
     private var hasAnyChanges: Bool {
@@ -442,6 +458,8 @@ private struct SettingsView: View {
         Task {
             let result = await store.testConnection(with: testSettings)
             isTesting = false
+            guard testSettings.proxyMode == draft.proxyMode, testSettings.proxyURL == draft.normalized.proxyURL,
+                  testSettings.customCodexPath == draft.customCodexPath else { testMessage = nil; return }
             switch result {
             case let .success(snapshot):
                 testMessage = "连接成功，当前剩余 \(snapshot.remainingPercent.map(String.init) ?? "--")%。"
@@ -477,6 +495,7 @@ private struct SettingsView: View {
     }
 
     private func restoreDraft() {
+        original = store.settings
         draft = store.settings
         proxyURLText = store.settings.proxyURL
         refreshMinutesText = String(store.settings.refreshIntervalMinutes)
@@ -495,8 +514,11 @@ private struct SettingsView: View {
         guard proxyInputError == nil else { return }
         refreshIsEditing = false
         focusedInput = nil
+        testMessage = nil
+        draft = draft.mergingChanges(since: original, into: store.settings)
         store.applySettings(draft)
         if store.settings == draft.normalized {
+            original = store.settings
             draft = store.settings
             proxyURLText = store.settings.proxyURL
             refreshMinutesText = String(store.settings.refreshIntervalMinutes)

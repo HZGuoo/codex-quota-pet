@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 public actor CodexRolloutTaskMonitor {
     public nonisolated let events: AsyncStream<CodexTaskEvent>
@@ -8,6 +9,9 @@ public actor CodexRolloutTaskMonitor {
 
     private struct FileState: Sendable {
         var offset: UInt64
+        var modified: Date?
+        var inode: UInt64?
+        var boundaryHash: Data?
         var pendingData = Data()
         var parseState: CodexRolloutParseState
         var todayUsage = CodexTokenUsage.zero
@@ -26,10 +30,28 @@ public actor CodexRolloutTaskMonitor {
         let deliverAfter: Date
     }
 
-    private struct LocalTokenFileState: Sendable {
-        var todayUsage = CodexTokenUsage.zero
-        var lastCumulativeUsage: CodexTokenUsage?
+    // Only complete lines are checkpointed. Titles, prompts and working directories stay in memory.
+    private struct Checkpoint: Codable {
+        let modified: Date
+        let inode: UInt64
+        let boundaryHash: Data
+        let active: Bool
+        let turn: String?
+        let activity: Date?
+        let approvals: Set<String>
+        let inputs: Set<String>
+        let offset: UInt64
+        let threadID: String
+        let subagent: Bool
+        let day: Date
+        let usage: CodexTokenUsage
+        let cumulative: CodexTokenUsage?
     }
+
+    private let cacheURL: URL?
+    private var watcher: SessionWatcher?
+    private var cacheDirty = false
+    private var nextCacheWrite = Date.distantPast
 
     private let continuation: AsyncStream<CodexTaskEvent>.Continuation
     private let statusContinuation: AsyncStream<CodexTaskStatusSummary>.Continuation
@@ -46,32 +68,36 @@ public actor CodexRolloutTaskMonitor {
     private var lastStatus = CodexTaskStatusSummary.zero
     private var lastThreadStatus = CodexTaskStatusSnapshot.empty
     private var usageDay: Date
+    private var usageDirty = true
     private var lastLocalTodayUsage = CodexTokenUsage.zero
 
-    private static let fileDiscoveryInterval: TimeInterval = 10
+    private static let fileDiscoveryInterval: TimeInterval = 120
     private static let recentFileGraceInterval: TimeInterval = 10 * 60
     private static let tokenReadChunkSize = 1024 * 1024
 
     public init(
         sessionsURL: URL? = nil,
-        calendar: Calendar = .autoupdatingCurrent
+        calendar: Calendar = .autoupdatingCurrent,
+        checkpointURL: URL? = nil
     ) {
         self.sessionsURL = sessionsURL
             ?? FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent(".codex/sessions", isDirectory: true)
+        self.cacheURL = checkpointURL ?? (sessionsURL == nil ? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)
+            .first?.appendingPathComponent("CodexQuotaPet/rollouts-v2.json") : nil)
         self.calendar = calendar
         self.usageDay = calendar.startOfDay(for: Date())
         var eventContinuation: AsyncStream<CodexTaskEvent>.Continuation!
         self.events = AsyncStream { eventContinuation = $0 }
         self.continuation = eventContinuation
         var statusContinuation: AsyncStream<CodexTaskStatusSummary>.Continuation!
-        self.statusUpdates = AsyncStream { statusContinuation = $0 }
+        self.statusUpdates = AsyncStream(bufferingPolicy: .bufferingNewest(8)) { statusContinuation = $0 }
         self.statusContinuation = statusContinuation
         var threadStatusContinuation: AsyncStream<CodexTaskStatusSnapshot>.Continuation!
-        self.threadStatusUpdates = AsyncStream { threadStatusContinuation = $0 }
+        self.threadStatusUpdates = AsyncStream(bufferingPolicy: .bufferingNewest(8)) { threadStatusContinuation = $0 }
         self.threadStatusContinuation = threadStatusContinuation
         var localTokenUsageContinuation: AsyncStream<CodexTokenUsage>.Continuation!
-        self.localTodayTokenUsageUpdates = AsyncStream { localTokenUsageContinuation = $0 }
+        self.localTodayTokenUsageUpdates = AsyncStream(bufferingPolicy: .bufferingNewest(8)) { localTokenUsageContinuation = $0 }
         self.localTokenUsageContinuation = localTokenUsageContinuation
     }
 
@@ -86,12 +112,16 @@ public actor CodexRolloutTaskMonitor {
     public func start(pollInterval: TimeInterval = 2) {
         guard pollingTask == nil else { return }
         startedAt = Date()
+        watcher = SessionWatcher(root: sessionsURL) { [weak self] paths in
+            Task { await self?.filesChanged(paths) }
+        }
         baselineExistingFiles()
         publishStatus(force: true)
         publishLocalTodayTokenUsage(force: true)
         pollingTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(max(0.5, pollInterval)))
+                let delay = await self?.pollDelay(pollInterval) ?? pollInterval
+                try? await Task.sleep(for: .seconds(delay))
                 guard !Task.isCancelled else { return }
                 await self?.scan(forceFileDiscovery: false)
             }
@@ -101,6 +131,8 @@ public actor CodexRolloutTaskMonitor {
     public func stop() {
         pollingTask?.cancel()
         pollingTask = nil
+        watcher = nil
+        saveCheckpoints()
         fileStates.removeAll()
         trackedFileURLs.removeAll()
         nextFileDiscoveryAt = .distantPast
@@ -119,49 +151,129 @@ public actor CodexRolloutTaskMonitor {
         scan(forceFileDiscovery: true)
     }
 
+    private func pollDelay(_ interval: TimeInterval) -> TimeInterval {
+        if !pendingApprovals.isEmpty { return 1 }
+        return watcher == nil ? max(0.5, interval) : max(10, interval)
+    }
+
+    private func filesChanged(_ paths: [String]) {
+        guard pollingTask != nil else { return }
+        let changed = Set(paths.filter { $0.hasPrefix(sessionsURL.path + "/") }
+            .map { URL(fileURLWithPath: $0) })
+        trackedFileURLs.formUnion(changed)
+        scan(forceFileDiscovery: changed.isEmpty, changed: changed)
+    }
+
+    private func cacheKey(_ url: URL) -> String {
+        Data(SHA256.hash(data: Data(url.path.utf8))).base64EncodedString()
+    }
+
+    // Verify the bytes immediately before a saved offset when a file has grown.
+    private func boundaryHash(_ handle: FileHandle, at offset: UInt64) throws -> Data? {
+        let length = min(offset, 4096)
+        guard length > 0 else { return nil }
+        try handle.seek(toOffset: offset - length)
+        guard let bytes = try handle.read(upToCount: Int(length)), bytes.count == Int(length) else { return nil }
+        return Data(SHA256.hash(data: bytes))
+    }
+
+    private func restore(_ record: Checkpoint, for file: RolloutFile) -> FileState? {
+        guard file.size >= record.offset, file.modifiedAt >= record.modified,
+              let attributes = try? FileManager.default.attributesOfItem(atPath: file.url.path),
+              (attributes[.systemFileNumber] as? NSNumber)?.uint64Value == record.inode else { return nil }
+        if file.size == record.offset {
+            guard file.modifiedAt == record.modified else { return nil }
+        } else {
+            guard let handle = try? FileHandle(forReadingFrom: file.url) else { return nil }
+            defer { try? handle.close() }
+            guard (try? boundaryHash(handle, at: record.offset)) == record.boundaryHash else { return nil }
+        }
+        var parsed = CodexRolloutParseState(threadID: record.threadID, currentTurnID: record.turn,
+            isSubagent: record.subagent, isTurnActive: record.active,
+            waitingApprovalCallIDs: record.approvals, waitingInputCallIDs: record.inputs)
+        parsed.lastActivity = record.activity
+        return FileState(offset: record.offset, modified: record.modified, inode: record.inode,
+            boundaryHash: record.boundaryHash, parseState: parsed,
+            todayUsage: record.day == usageDay ? record.usage : .zero,
+            lastCumulativeUsage: record.cumulative)
+    }
+
+    private func saveCheckpoints() {
+        guard cacheDirty, let cacheURL else { return }
+        nextCacheWrite = Date().addingTimeInterval(60)
+        var records: [String: Checkpoint] = [:]
+        for (url, state) in fileStates {
+            guard let modified = state.modified, let inode = state.inode,
+                  let hash = state.boundaryHash else { continue }
+            let parsed = state.parseState
+            records[cacheKey(url)] = Checkpoint(modified: modified, inode: inode, boundaryHash: hash,
+                active: parsed.isTurnActive, turn: parsed.currentTurnID, activity: parsed.lastActivity,
+                approvals: parsed.waitingApprovalCallIDs, inputs: parsed.waitingInputCallIDs,
+                offset: state.offset - UInt64(state.pendingData.count),
+                threadID: state.parseState.threadID, subagent: state.parseState.isSubagent,
+                day: usageDay, usage: state.todayUsage, cumulative: state.lastCumulativeUsage)
+        }
+        do {
+            try FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try JSONEncoder().encode(records).write(to: cacheURL, options: .atomic)
+            cacheDirty = false
+        } catch { /* The next startup can rebuild from the original logs. */ }
+    }
+
     private func baselineExistingFiles() {
         fileStates.removeAll()
         trackedFileURLs.removeAll()
+        let records = cacheURL.flatMap { try? Data(contentsOf: $0) }
+            .flatMap { try? JSONDecoder().decode([String: Checkpoint].self, from: $0) } ?? [:]
         let recentThreshold = Date().addingTimeInterval(-Self.recentFileGraceInterval)
-        for file in rolloutFiles() {
-            let parseState = bootstrapParseState(for: file.url, size: file.size)
-            let tokenState = file.modifiedAt >= usageDay
-                ? bootstrapTodayTokenUsage(for: file.url)
-                : LocalTokenFileState()
-            let state = FileState(
-                offset: file.size,
-                parseState: parseState,
-                todayUsage: tokenState.todayUsage,
-                lastCumulativeUsage: tokenState.lastCumulativeUsage
-            )
-            fileStates[file.url] = state
-            if state.parseState.isTurnActive || file.modifiedAt >= recentThreshold {
+        for file in rolloutFiles().sorted(by: { $0.modifiedAt > $1.modifiedAt }) {
+            let restored = records[cacheKey(file.url)].flatMap { restore($0, for: file) }
+            fileStates[file.url] = restored ?? FileState(offset: 0,
+                parseState: CodexRolloutParseState(threadID: file.url.deletingPathExtension().lastPathComponent))
+            if restored?.offset != file.size {
+                readAppendedData(from: file.url, size: file.size, baseline: true)
+            }
+            if fileStates[file.url]?.parseState.isTurnActive == true || file.modifiedAt >= recentThreshold {
                 trackedFileURLs.insert(file.url)
             }
         }
-        nextFileDiscoveryAt = Date().addingTimeInterval(Self.fileDiscoveryInterval)
+        saveCheckpoints()
+        nextFileDiscoveryAt = Date().addingTimeInterval(watcher == nil ? 10 : Self.fileDiscoveryInterval)
     }
 
-    private func scan(forceFileDiscovery: Bool) {
+    private func scan(forceFileDiscovery: Bool, changed: Set<URL>? = nil) {
         let currentDay = calendar.startOfDay(for: Date())
         let didChangeUsageDay = !calendar.isDate(currentDay, inSameDayAs: usageDay)
         if didChangeUsageDay {
+            usageDirty = true
             usageDay = currentDay
             for url in fileStates.keys {
                 fileStates[url]?.todayUsage = .zero
             }
         }
 
-        if forceFileDiscovery || Date() >= nextFileDiscoveryAt {
-            refreshTrackedFiles()
-        }
+        let discover = forceFileDiscovery || Date() >= nextFileDiscoveryAt
+        if discover { refreshTrackedFiles() }
 
-        for url in Array(trackedFileURLs) {
-            guard let size = fileSize(url) else {
+        let files = discover ? trackedFileURLs : (changed ?? trackedFileURLs)
+        for url in files {
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  attributes[.type] as? FileAttributeType == .typeRegular,
+                  let size = (attributes[.size] as? NSNumber)?.uint64Value else {
                 trackedFileURLs.remove(url)
+                usageDirty = true
                 fileStates.removeValue(forKey: url)
                 pendingApprovals = pendingApprovals.filter { $0.value.fileURL != url }
                 continue
+            }
+            if let previous = fileStates[url], let inode = previous.inode,
+               inode != (attributes[.systemFileNumber] as? NSNumber)?.uint64Value ||
+                (previous.offset == size && previous.modified != attributes[.modificationDate] as? Date) {
+                fileStates[url] = nil
+                pendingApprovals = pendingApprovals.filter { $0.value.fileURL != url }
+                usageDirty = true
+                cacheDirty = true
             }
             if fileStates[url] == nil {
                 fileStates[url] = FileState(
@@ -171,9 +283,7 @@ public actor CodexRolloutTaskMonitor {
             }
             readAppendedData(from: url, size: size)
         }
-        if didChangeUsageDay {
-            recomputeTodayTokenUsage()
-        }
+        if Date() >= nextCacheWrite { saveCheckpoints() }
         flushPendingApprovals()
         publishStatus()
         publishLocalTodayTokenUsage()
@@ -182,6 +292,7 @@ public actor CodexRolloutTaskMonitor {
     private func refreshTrackedFiles() {
         let files = rolloutFiles()
         let existingURLs = Set(files.map(\.url))
+        usageDirty = true
         fileStates = fileStates.filter { existingURLs.contains($0.key) }
         pendingApprovals = pendingApprovals.filter { existingURLs.contains($0.value.fileURL) }
 
@@ -197,22 +308,26 @@ public actor CodexRolloutTaskMonitor {
                 )
             }
             if fileStates[file.url]?.parseState.isTurnActive == true
-                || file.modifiedAt >= recentThreshold {
+                || fileStates[file.url]?.offset != file.size || file.modifiedAt >= recentThreshold {
                 nextTrackedFileURLs.insert(file.url)
             }
         }
         trackedFileURLs = nextTrackedFileURLs
-        nextFileDiscoveryAt = Date().addingTimeInterval(Self.fileDiscoveryInterval)
+        nextFileDiscoveryAt = Date().addingTimeInterval(watcher == nil ? 10 : Self.fileDiscoveryInterval)
     }
 
-    private func readAppendedData(from url: URL, size: UInt64) {
+    private func readAppendedData(from url: URL, size: UInt64, baseline: Bool = false) {
         guard var state = fileStates[url] else { return }
         if size < state.offset {
+            pendingApprovals = pendingApprovals.filter { $0.value.fileURL != url }
+            cacheDirty = true
+            state.boundaryHash = nil
             state.offset = 0
             state.pendingData.removeAll()
             state.parseState = CodexRolloutParseState(
                 threadID: url.deletingPathExtension().lastPathComponent
             )
+            usageDirty = true
             state.todayUsage = .zero
             state.lastCumulativeUsage = nil
         }
@@ -225,37 +340,56 @@ public actor CodexRolloutTaskMonitor {
 
         do {
             try handle.seek(toOffset: state.offset)
-            guard let data = try handle.readToEnd(), !data.isEmpty else {
-                fileStates[url] = state
-                return
+            while state.offset < size {
+                let count = Int(min(size - state.offset, UInt64(Self.tokenReadChunkSize)))
+                guard let data = try handle.read(upToCount: count), !data.isEmpty else { break }
+                state.offset += UInt64(data.count)
+                state.pendingData.append(data)
+                consumeCompleteLines(in: &state, fileURL: url, baseline: baseline)
             }
-            state.offset += UInt64(data.count)
-            state.pendingData.append(data)
-            consumeCompleteLines(in: &state, fileURL: url)
+            let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+            state.modified = attributes?[.modificationDate] as? Date
+            state.inode = (attributes?[.systemFileNumber] as? NSNumber)?.uint64Value
+            let completeOffset = state.offset - UInt64(state.pendingData.count)
+            state.boundaryHash = try? boundaryHash(handle, at: completeOffset)
+            cacheDirty = true
             fileStates[url] = state
         } catch {
+            // A short read can advance the parser beyond the last validated boundary.
+            state.boundaryHash = nil
             fileStates[url] = state
         }
     }
 
-    private func consumeCompleteLines(in state: inout FileState, fileURL: URL) {
-        while let newline = state.pendingData.firstIndex(of: 0x0A) {
-            let line = Data(state.pendingData[..<newline])
-            state.pendingData.removeSubrange(...newline)
-            guard !line.isEmpty else { continue }
-            if let tokenEvent = CodexLocalTokenUsageParser.parse(line: line) {
+    private func consumeCompleteLines(in state: inout FileState, fileURL: URL, baseline: Bool) {
+        var start = state.pendingData.startIndex
+        defer { state.pendingData.removeSubrange(..<start) }
+        while let newline = state.pendingData[start...].firstIndex(of: 0x0A) {
+            let line = state.pendingData[start..<newline]
+            start = newline + 1
+            guard !line.isEmpty,
+                  let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
+            if let tokenEvent = CodexLocalTokenUsageParser.parse(object: object) {
                 let delta = tokenUsageDelta(
                     for: tokenEvent,
                     previous: &state.lastCumulativeUsage
                 )
                 if calendar.isDate(tokenEvent.occurredAt, inSameDayAs: usageDay) {
+                    usageDirty = true
                     state.todayUsage = state.todayUsage + delta
                 }
+                continue
             }
-            if let resolvedCallID = CodexRolloutEventParser.resolvedToolCallID(line: line) {
-                pendingApprovals.removeValue(forKey: resolvedCallID)
+            let events = CodexRolloutEventParser.parse(object: object, state: &state.parseState)
+            guard !baseline else { continue }
+            if !pendingApprovals.isEmpty {
+                pendingApprovals = pendingApprovals.filter { id, pending in
+                    pending.fileURL != fileURL || (state.parseState.isTurnActive
+                        && pending.event.turnID == state.parseState.currentTurnID
+                        && state.parseState.waitingApprovalCallIDs.contains(id))
+                }
             }
-            for event in CodexRolloutEventParser.parse(line: line, state: &state.parseState) {
+            for event in events {
                 guard event.occurredAt >= startedAt.addingTimeInterval(-1) else { continue }
                 if event.kind == .waitingForApproval,
                    let detail = event.detail,
@@ -273,6 +407,10 @@ public actor CodexRolloutTaskMonitor {
                         fileURL: fileURL,
                         deliverAfter: Date().addingTimeInterval(2.5)
                     )
+                    Task { [weak self] in
+                        try? await Task.sleep(for: .milliseconds(2500))
+                        await self?.checkApproval(callID)
+                    }
                 } else {
                     continuation.yield(event)
                 }
@@ -280,25 +418,33 @@ public actor CodexRolloutTaskMonitor {
         }
     }
 
+    private func checkApproval(_ callID: String) {
+        guard let pending = pendingApprovals[callID] else { return }
+        scan(forceFileDiscovery: false, changed: [pending.fileURL])
+    }
+
     private func flushPendingApprovals() {
         let now = Date()
         let due = pendingApprovals.filter { $0.value.deliverAfter <= now }
         for (callID, pending) in due {
             pendingApprovals.removeValue(forKey: callID)
-            if var fileState = fileStates[pending.fileURL] {
-                fileState.parseState.waitingApprovalCallIDs.insert(callID)
-                fileStates[pending.fileURL] = fileState
-            }
+            guard let state = fileStates[pending.fileURL]?.parseState, state.isTurnActive,
+                  state.currentTurnID == pending.event.turnID,
+                  state.waitingApprovalCallIDs.contains(callID) else { continue }
             continuation.yield(pending.event)
         }
     }
 
     private func publishStatus(force: Bool = false) {
+        var turns: [String: String] = [:]
+        var updated: [String: Date] = [:]
         var byThreadID: [String: CodexTaskLiveState] = [:]
         for url in trackedFileURLs {
             guard let fileState = fileStates[url] else { continue }
             let state = fileState.parseState
             guard !state.isSubagent, state.isTurnActive else { continue }
+            turns[state.threadID] = state.currentTurnID
+            updated[state.threadID] = state.lastActivity
             let liveState: CodexTaskLiveState
             if !state.waitingInputCallIDs.isEmpty {
                 liveState = .waitingForInput
@@ -313,7 +459,7 @@ public actor CodexRolloutTaskMonitor {
                 byThreadID[state.threadID] = liveState
             }
         }
-        let threadStatus = CodexTaskStatusSnapshot(byThreadID: byThreadID)
+        let threadStatus = CodexTaskStatusSnapshot(byThreadID: byThreadID, turnIDs: turns, updatedAt: updated)
         let summary = threadStatus.summary
         guard force || summary != lastStatus || threadStatus != lastThreadStatus else { return }
         lastStatus = summary
@@ -336,101 +482,6 @@ public actor CodexRolloutTaskMonitor {
         return priority(second) > priority(first) ? second : first
     }
 
-    private func bootstrapParseState(for url: URL, size: UInt64) -> CodexRolloutParseState {
-        var state = CodexRolloutParseState(threadID: url.deletingPathExtension().lastPathComponent)
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return state }
-        defer { try? handle.close() }
-
-        let recentThreshold = Date().addingTimeInterval(-24 * 60 * 60)
-        let isRecent = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))
-            .flatMap(\.contentModificationDate)
-            .map { $0 >= recentThreshold }
-            ?? false
-        if isRecent, size <= 128 * 1024 * 1024,
-           let data = try? handle.readToEnd() {
-            parseBootstrapLines(data, droppingFirstPartialLine: false, state: &state)
-            return state
-        }
-
-        let headLimit = 128 * 1024
-        if let head = try? handle.read(upToCount: headLimit) {
-            if let firstLine = head.split(separator: 0x0A, omittingEmptySubsequences: true).first {
-                _ = CodexRolloutEventParser.parse(line: Data(firstLine), state: &state)
-            }
-        }
-
-        let tailLimit: UInt64 = 512 * 1024
-        if size > UInt64(headLimit) {
-            let tailOffset = size > tailLimit ? size - tailLimit : UInt64(headLimit)
-            try? handle.seek(toOffset: tailOffset)
-            if let tail = try? handle.readToEnd() {
-                parseBootstrapLines(tail, droppingFirstPartialLine: tailOffset > 0, state: &state)
-            }
-        }
-        return state
-    }
-
-    private func parseBootstrapLines(
-        _ data: Data,
-        droppingFirstPartialLine: Bool,
-        state: inout CodexRolloutParseState
-    ) {
-        var lines = data.split(separator: 0x0A, omittingEmptySubsequences: true)
-        if droppingFirstPartialLine, !lines.isEmpty { lines.removeFirst() }
-        for line in lines {
-            _ = CodexRolloutEventParser.parse(line: Data(line), state: &state)
-        }
-    }
-
-    private func recomputeTodayTokenUsage() {
-        for url in trackedFileURLs {
-            let tokenState = bootstrapTodayTokenUsage(for: url)
-            fileStates[url]?.todayUsage = tokenState.todayUsage
-            fileStates[url]?.lastCumulativeUsage = tokenState.lastCumulativeUsage
-        }
-    }
-
-    private func bootstrapTodayTokenUsage(for url: URL) -> LocalTokenFileState {
-        guard let handle = try? FileHandle(forReadingFrom: url) else {
-            return LocalTokenFileState()
-        }
-        defer { try? handle.close() }
-
-        var state = LocalTokenFileState()
-        var pending = Data()
-        while let data = try? handle.read(upToCount: Self.tokenReadChunkSize), !data.isEmpty {
-            pending.append(data)
-            consumeTokenUsageLines(in: &pending, state: &state)
-        }
-        if !pending.isEmpty,
-           let tokenEvent = CodexLocalTokenUsageParser.parse(line: pending) {
-            consumeTokenUsageEvent(tokenEvent, state: &state)
-        }
-        return state
-    }
-
-    private func consumeTokenUsageLines(
-        in pending: inout Data,
-        state: inout LocalTokenFileState
-    ) {
-        while let newline = pending.firstIndex(of: 0x0A) {
-            let line = Data(pending[..<newline])
-            pending.removeSubrange(...newline)
-            guard let tokenEvent = CodexLocalTokenUsageParser.parse(line: line) else { continue }
-            consumeTokenUsageEvent(tokenEvent, state: &state)
-        }
-    }
-
-    private func consumeTokenUsageEvent(
-        _ event: CodexLocalTokenUsageEvent,
-        state: inout LocalTokenFileState
-    ) {
-        let delta = tokenUsageDelta(for: event, previous: &state.lastCumulativeUsage)
-        if calendar.isDate(event.occurredAt, inSameDayAs: usageDay) {
-            state.todayUsage = state.todayUsage + delta
-        }
-    }
-
     private func tokenUsageDelta(
         for event: CodexLocalTokenUsageEvent,
         previous: inout CodexTokenUsage?
@@ -450,6 +501,8 @@ public actor CodexRolloutTaskMonitor {
     }
 
     private func publishLocalTodayTokenUsage(force: Bool = false) {
+        guard force || usageDirty else { return }
+        usageDirty = false
         let total = fileStates.values.reduce(.zero) { $0 + $1.todayUsage }
         guard force || total != lastLocalTodayUsage else { return }
         lastLocalTodayUsage = total
@@ -475,11 +528,5 @@ public actor CodexRolloutTaskMonitor {
             files.append(RolloutFile(url: url, size: UInt64(size), modifiedAt: modifiedAt))
         }
         return files
-    }
-
-    private func fileSize(_ url: URL) -> UInt64? {
-        // Enumerated URLs may cache the size from the previous discovery pass.
-        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
-        return (attributes?[.size] as? NSNumber)?.uint64Value
     }
 }

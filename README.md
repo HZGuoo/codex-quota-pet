@@ -18,7 +18,10 @@
 Codex Quota Pet is an open-source macOS monitor and reusable Swift package for
 Codex quota windows, aggregate token usage, and top-level task states. It uses
 the local `codex app-server` and minimum metadata from local Codex session files.
-It never reads or stores authentication tokens, prompts, or response text.
+The desktop app parses session logs locally and may use prompt excerpts for
+notification titles. Its disk cache contains session, turn and pending call identifiers,
+file metadata, path and checkpoint hashes, task status and aggregate counts. It excludes prompt and response text.
+Authenticated proxy URLs are stored in macOS Keychain.
 
 The draggable quota orb is one optional frontend. The reusable
 `CodexQuotaPetCore` library and `codex-observe` CLI make the same

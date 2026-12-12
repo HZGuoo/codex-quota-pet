@@ -149,6 +149,40 @@ public struct AppSettings: Codable, Equatable, Sendable {
         return copy
     }
 
+    public var proxySummary: String {
+        guard proxyMode != .disabled else { return "直连" }
+        guard let parts = URLComponents(string: proxyURL),
+              let scheme = parts.scheme, let host = parts.host, let port = parts.port else { return "代理地址无效" }
+        return "\(scheme)://\(host):\(port)"
+    }
+
+    // Preserve edits while adopting fields changed from the menu or desktop pet.
+    public func mergingChanges(since original: Self, into latest: Self) -> Self {
+        var result = latest
+        func merge<T: Equatable>(_ key: WritableKeyPath<Self, T>) {
+            if self[keyPath: key] != original[keyPath: key] { result[keyPath: key] = self[keyPath: key] }
+        }
+        merge(\.proxyMode)
+        merge(\.proxyURL)
+        merge(\.allowDirectFallback)
+        merge(\.refreshIntervalSeconds)
+        merge(\.showPet)
+        merge(\.alwaysOnTop)
+        merge(\.mousePassthrough)
+        merge(\.collapsePetOnFocusLoss)
+        merge(\.compactQuotaDisplayMode)
+        merge(\.tokenUsageDisplayMode)
+        merge(\.launchAtLogin)
+        merge(\.customCodexPath)
+        merge(\.taskNotificationsEnabled)
+        merge(\.notifyTaskCompleted)
+        merge(\.notifyTaskFailed)
+        merge(\.notifyWaitingForApproval)
+        merge(\.notifyWaitingForInput)
+        merge(\.privateNotificationContent)
+        return result
+    }
+
     private enum CodingKeys: String, CodingKey {
         case proxyMode
         case proxyURL

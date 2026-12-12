@@ -24,6 +24,20 @@ public enum CodexAppServerError: LocalizedError, Equatable {
     case processExited(String?)
     case writeFailed(String)
 
+    /// Retry only idempotent reads on transport or temporary service failures.
+    public var isTransientServerError: Bool {
+        guard case let .serverError(code, message) = self else { return false }
+        switch code {
+        case 408, 500, 502, 503, 504, -32603: return true
+        case 400, 401, 403, 404, 429, -32600, -32601, -32602: return false
+        default:
+            let detail = message.lowercased()
+            return ["timed out", "timeout", "temporarily unavailable", "connection reset",
+                    "connection refused", "bad gateway", "service unavailable", "network is down"]
+                .contains { detail.contains($0) }
+        }
+    }
+
     public var errorDescription: String? {
         switch self {
         case .notRunning:
@@ -210,12 +224,14 @@ public actor CodexAppServerClient {
     }
 
     public func readThreadStatusInventory(
-        timeoutSeconds: TimeInterval = 15
+        timeoutSeconds: TimeInterval = 15,
+        recentOnly: Bool = false
     ) async throws -> CodexThreadTaskStatusInventory {
         var activeByThreadID: [String: CodexTaskLiveState] = [:]
         var inactiveThreadIDs: Set<String> = []
         var cursor: String?
         var seenCursors: Set<String> = []
+        var updatedAt: [String: Date] = [:]
 
         repeat {
             var params: [String: Any] = [
@@ -238,6 +254,7 @@ public actor CodexAppServerClient {
             )
             let page = try CodexAppServerTaskEventParser.statusPage(data)
 
+            updatedAt.merge(page.updatedAt) { _, new in new }
             for threadID in page.inactiveThreadIDs {
                 activeByThreadID.removeValue(forKey: threadID)
                 inactiveThreadIDs.insert(threadID)
@@ -247,7 +264,7 @@ public actor CodexAppServerClient {
                 activeByThreadID[threadID] = state
             }
 
-            guard let nextCursor = page.nextCursor, !nextCursor.isEmpty else {
+            guard !recentOnly, let nextCursor = page.nextCursor, !nextCursor.isEmpty else {
                 cursor = nil
                 continue
             }
@@ -259,7 +276,8 @@ public actor CodexAppServerClient {
 
         return CodexThreadTaskStatusInventory(
             activeByThreadID: activeByThreadID,
-            inactiveThreadIDs: inactiveThreadIDs
+            inactiveThreadIDs: inactiveThreadIDs,
+            updatedAt: updatedAt
         )
     }
 
@@ -375,7 +393,7 @@ public actor CodexAppServerClient {
 
     private static func sanitize(_ line: String) -> String {
         let lowered = line.lowercased()
-        if lowered.contains("token") || lowered.contains("authorization") || lowered.contains("bearer") {
+        if (lowered.contains("://") && lowered.contains("@")) || lowered.contains("token") || lowered.contains("authorization") || lowered.contains("bearer") {
             return "[已隐藏可能包含凭证的日志]"
         }
         return String(line.prefix(500))

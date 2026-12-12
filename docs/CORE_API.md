@@ -21,6 +21,12 @@ release series:
 - `CodexRolloutEventParser` and `CodexLocalTokenUsageParser`: parsers for the
   minimum local metadata needed by offline tools.
 
+The default `readThreadStatusInventory()` still reads every page. Passing
+`recentOnly: true` reads just the first page sorted by update time. Missing
+threads on that page have unknown status. `CodexRolloutTaskMonitor` supports an
+optional `checkpointURL` for a custom sessions directory. Its bounded status
+streams expose snapshots and can drop older entries when consumers lag.
+
 Breaking API changes may occur before `1.0`, but they will be documented in
 `CHANGELOG.md`. Consumers should pin a minor version while the package is `0.x`.
 
