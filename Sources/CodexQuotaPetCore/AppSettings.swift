@@ -224,8 +224,8 @@ public extension AppSettings {
         guard !proxyURL.isEmpty else { throw SettingsValidationError.missingProxyURL }
         guard let components = URLComponents(string: proxyURL),
               let scheme = components.scheme?.lowercased(),
-              components.host != nil,
-              components.port != nil else {
+              components.host?.isEmpty == false,
+              let port = components.port, (1...65535).contains(port) else {
             throw SettingsValidationError.invalidProxyURL
         }
 

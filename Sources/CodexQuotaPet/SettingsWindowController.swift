@@ -99,6 +99,11 @@ private struct SettingsView: View {
                         )
                         .frame(maxWidth: 340)
                         .focused($focusedInput, equals: .proxyURL)
+                        .onChange(of: proxyURLText) { value in
+                            draft.proxyURL = value
+                            proxyInputError = nil
+                        }
+                        .onChange(of: draft.proxyMode) { _ in proxyInputError = nil }
                         .onSubmit { finishProxyEditing() }
                         .disabled(draft.proxyMode == .disabled)
                         .accessibilityLabel("代理地址")
@@ -295,7 +300,7 @@ private struct SettingsView: View {
                     Label("应用修改", systemImage: "checkmark")
                 }
                     .buttonStyle(AppActionButtonStyle(foregroundColor: AuroraStyle.accent))
-                    .disabled(hasUnconfirmedInput || !hasDraftChanges)
+                    .disabled(refreshInputError != nil || !hasDraftChanges)
             }
 
             if let testMessage {
@@ -376,12 +381,6 @@ private struct SettingsView: View {
         .buttonStyle(RefreshAdjustmentButtonStyle())
         .disabled(currentValue == boundary)
         .accessibilityLabel(Text(accessibilityLabel))
-    }
-
-    private var hasUnconfirmedInput: Bool {
-        proxyIsEditing
-            || proxyInputError != nil
-            || refreshInputError != nil
     }
 
     private var hasDraftChanges: Bool {
@@ -491,7 +490,9 @@ private struct SettingsView: View {
     }
 
     private func applyDraft() {
-        guard !hasUnconfirmedInput else { return }
+        guard refreshInputError == nil else { return }
+        finishProxyEditing()
+        guard proxyInputError == nil else { return }
         refreshIsEditing = false
         focusedInput = nil
         store.applySettings(draft)

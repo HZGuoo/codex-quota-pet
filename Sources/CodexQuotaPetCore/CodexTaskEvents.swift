@@ -392,7 +392,7 @@ public enum CodexAppServerTaskEventParser {
                 } else {
                     activeByThreadID[threadID] = .running
                 }
-            } else if type == "idle" || type == "notLoaded" || type == "systemError" {
+            } else if type == "idle" || type == "systemError" {
                 inactiveThreadIDs.insert(threadID)
             }
         }
@@ -416,6 +416,8 @@ public enum CodexAppServerTaskEventParser {
                   let status = params["status"] as? [String: Any],
                   let type = status["type"] as? String else { return nil }
             guard type == "active" else {
+                // A separate app-server may not have loaded a running desktop thread.
+                guard type == "idle" || type == "systemError" else { return nil }
                 return CodexThreadTaskStatusUpdate(threadID: threadID, state: nil)
             }
             let flags = status["activeFlags"] as? [String] ?? []

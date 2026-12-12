@@ -106,6 +106,10 @@ final class QuotaStore: ObservableObject {
             guard let self else { return }
             for await status in taskMonitor.threadStatusUpdates {
                 guard !Task.isCancelled else { return }
+                // A new local turn supersedes an earlier idle inventory entry.
+                for id in status.byThreadID.keys where self.rolloutTaskStatus.byThreadID[id] == nil {
+                    self.appServerInactiveThreadIDs.remove(id)
+                }
                 self.rolloutTaskStatus = status
                 self.publishMergedTaskStatus()
             }

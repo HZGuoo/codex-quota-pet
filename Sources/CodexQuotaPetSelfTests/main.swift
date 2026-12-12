@@ -504,16 +504,16 @@ struct CodexQuotaPetSelfTests {
             try expect(inventory.activeByThreadID["thread-approval"] == .waitingForApproval, "expected paged approval thread")
             try expect(inventory.activeByThreadID["thread-child"] == nil, "child thread should not be counted")
             try expect(
-                inventory.inactiveThreadIDs == ["thread-stale", "thread-idle", "thread-error"],
+                inventory.inactiveThreadIDs == ["thread-idle", "thread-error"],
                 "expected all authoritative inactive states"
             )
-            let staleRollout = CodexTaskStatusSnapshot(byThreadID: ["thread-stale": .running])
+            let staleRollout = CodexTaskStatusSnapshot(byThreadID: ["thread-stale": .running, "thread-idle": .running])
             try expect(
                 staleRollout.overlaying(
                     inventory.activeByThreadID,
                     inactiveThreadIDs: inventory.inactiveThreadIDs
-                ).summary == CodexTaskStatusSummary(runningCount: 1, waitingApprovalCount: 1),
-                "authoritative inventory should suppress stale rollout state"
+                ).summary == CodexTaskStatusSummary(runningCount: 2, waitingApprovalCount: 1),
+                "keep locally running notLoaded threads and suppress explicitly idle threads"
             )
             try expect(snapshot.remainingPercent == 60, "expected fake remaining value")
             try expect(notification?.method == "thread/status/changed", "expected full notification method")

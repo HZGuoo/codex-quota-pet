@@ -478,8 +478,8 @@ public actor CodexRolloutTaskMonitor {
     }
 
     private func fileSize(_ url: URL) -> UInt64? {
-        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
-              let fileSize = values.fileSize else { return nil }
-        return UInt64(fileSize)
+        // Enumerated URLs may cache the size from the previous discovery pass.
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return (attributes?[.size] as? NSNumber)?.uint64Value
     }
 }
