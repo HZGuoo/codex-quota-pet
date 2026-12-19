@@ -13,6 +13,7 @@ public actor CodexRolloutTaskMonitor {
         var inode: UInt64?
         var boundaryHash: Data?
         var pendingData = Data()
+        var skippingLongLine = false
         var parseState: CodexRolloutParseState
         var todayUsage = CodexTokenUsage.zero
         var lastCumulativeUsage: CodexTokenUsage?
@@ -71,7 +72,10 @@ public actor CodexRolloutTaskMonitor {
     private var usageDirty = true
     private var lastLocalTodayUsage = CodexTokenUsage.zero
 
-    private static let fileDiscoveryInterval: TimeInterval = 120
+    private static let fileDiscoveryInterval: TimeInterval = 900
+    private static let maxLineBytes = 8 * 1024 * 1024
+    private var missingFiles: Set<URL> = []
+    private var sources: [String: Set<URL>] = [:]
     private static let recentFileGraceInterval: TimeInterval = 10 * 60
     private static let tokenReadChunkSize = 1024 * 1024
 
@@ -88,7 +92,7 @@ public actor CodexRolloutTaskMonitor {
         self.calendar = calendar
         self.usageDay = calendar.startOfDay(for: Date())
         var eventContinuation: AsyncStream<CodexTaskEvent>.Continuation!
-        self.events = AsyncStream { eventContinuation = $0 }
+        self.events = AsyncStream(bufferingPolicy: .bufferingNewest(256)) { eventContinuation = $0 }
         self.continuation = eventContinuation
         var statusContinuation: AsyncStream<CodexTaskStatusSummary>.Continuation!
         self.statusUpdates = AsyncStream(bufferingPolicy: .bufferingNewest(8)) { statusContinuation = $0 }
@@ -132,6 +136,8 @@ public actor CodexRolloutTaskMonitor {
         pollingTask?.cancel()
         pollingTask = nil
         watcher = nil
+        missingFiles.removeAll()
+        sources.removeAll()
         saveCheckpoints()
         fileStates.removeAll()
         trackedFileURLs.removeAll()
@@ -153,7 +159,8 @@ public actor CodexRolloutTaskMonitor {
 
     private func pollDelay(_ interval: TimeInterval) -> TimeInterval {
         if !pendingApprovals.isEmpty { return 1 }
-        return watcher == nil ? max(0.5, interval) : max(10, interval)
+        guard watcher != nil else { return max(0.5, interval) }
+        return max(lastThreadStatus.byThreadID.isEmpty ? 60 : 10, interval)
     }
 
     private func filesChanged(_ paths: [String]) {
@@ -203,7 +210,7 @@ public actor CodexRolloutTaskMonitor {
         nextCacheWrite = Date().addingTimeInterval(60)
         var records: [String: Checkpoint] = [:]
         for (url, state) in fileStates {
-            guard let modified = state.modified, let inode = state.inode,
+            guard !state.skippingLongLine, let modified = state.modified, let inode = state.inode,
                   let hash = state.boundaryHash else { continue }
             let parsed = state.parseState
             records[cacheKey(url)] = Checkpoint(modified: modified, inode: inode, boundaryHash: hash,
@@ -238,6 +245,9 @@ public actor CodexRolloutTaskMonitor {
                 trackedFileURLs.insert(file.url)
             }
         }
+        for (url, state) in fileStates {
+            sources[state.parseState.threadID, default: []].insert(url)
+        }
         saveCheckpoints()
         nextFileDiscoveryAt = Date().addingTimeInterval(watcher == nil ? 10 : Self.fileDiscoveryInterval)
     }
@@ -261,12 +271,28 @@ public actor CodexRolloutTaskMonitor {
             guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
                   attributes[.type] as? FileAttributeType == .typeRegular,
                   let size = (attributes[.size] as? NSNumber)?.uint64Value else {
+                // Confirm absence on a second scan. Permission and transient I/O
+                // errors must not erase a task or its accumulated token count.
+                guard missingFiles.contains(url) else { missingFiles.insert(url); continue }
+                do {
+                    _ = try FileManager.default.attributesOfItem(atPath: url.path)
+                } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+                    // Confirmed removal.
+                } catch { continue }
+                missingFiles.remove(url)
+                if let id = fileStates[url]?.parseState.threadID {
+                    sources[id]?.remove(url)
+                    if sources[id]?.isEmpty == true { sources[id] = nil }
+                }
+                cacheDirty = true
                 trackedFileURLs.remove(url)
                 usageDirty = true
                 fileStates.removeValue(forKey: url)
                 pendingApprovals = pendingApprovals.filter { $0.value.fileURL != url }
                 continue
             }
+            missingFiles.remove(url)
+            let oldID = fileStates[url]?.parseState.threadID
             if let previous = fileStates[url], let inode = previous.inode,
                inode != (attributes[.systemFileNumber] as? NSNumber)?.uint64Value ||
                 (previous.offset == size && previous.modified != attributes[.modificationDate] as? Date) {
@@ -282,6 +308,13 @@ public actor CodexRolloutTaskMonitor {
                 )
             }
             readAppendedData(from: url, size: size)
+            if let id = fileStates[url]?.parseState.threadID, id != oldID || sources[id]?.contains(url) != true {
+                if let oldID, oldID != id {
+                    sources[oldID]?.remove(url)
+                    if sources[oldID]?.isEmpty == true { sources[oldID] = nil }
+                }
+                sources[id, default: []].insert(url)
+            }
         }
         if Date() >= nextCacheWrite { saveCheckpoints() }
         flushPendingApprovals()
@@ -292,12 +325,8 @@ public actor CodexRolloutTaskMonitor {
     private func refreshTrackedFiles() {
         let files = rolloutFiles()
         let existingURLs = Set(files.map(\.url))
-        usageDirty = true
-        fileStates = fileStates.filter { existingURLs.contains($0.key) }
-        pendingApprovals = pendingApprovals.filter { existingURLs.contains($0.value.fileURL) }
-
         let recentThreshold = Date().addingTimeInterval(-Self.recentFileGraceInterval)
-        var nextTrackedFileURLs: Set<URL> = []
+        var nextTrackedFileURLs = Set(fileStates.keys).subtracting(existingURLs)
         for file in files {
             if fileStates[file.url] == nil {
                 fileStates[file.url] = FileState(
@@ -308,7 +337,7 @@ public actor CodexRolloutTaskMonitor {
                 )
             }
             if fileStates[file.url]?.parseState.isTurnActive == true
-                || fileStates[file.url]?.offset != file.size || file.modifiedAt >= recentThreshold {
+                || fileStates[file.url]?.modified != file.modifiedAt || fileStates[file.url]?.offset != file.size || file.modifiedAt >= recentThreshold {
                 nextTrackedFileURLs.insert(file.url)
             }
         }
@@ -324,6 +353,7 @@ public actor CodexRolloutTaskMonitor {
             state.boundaryHash = nil
             state.offset = 0
             state.pendingData.removeAll()
+            state.skippingLongLine = false
             state.parseState = CodexRolloutParseState(
                 threadID: url.deletingPathExtension().lastPathComponent
             )
@@ -344,8 +374,23 @@ public actor CodexRolloutTaskMonitor {
                 let count = Int(min(size - state.offset, UInt64(Self.tokenReadChunkSize)))
                 guard let data = try handle.read(upToCount: count), !data.isEmpty else { break }
                 state.offset += UInt64(data.count)
-                state.pendingData.append(data)
-                consumeCompleteLines(in: &state, fileURL: url, baseline: baseline)
+                // Search only the new chunk, even for lines spanning many reads.
+                var cursor = data.startIndex
+                while cursor < data.endIndex {
+                    let newline = data[cursor...].firstIndex(of: 0x0A)
+                    let end = newline ?? data.endIndex
+                    if state.pendingData.count + (end - cursor) > Self.maxLineBytes {
+                        state.pendingData = Data()
+                        state.skippingLongLine = true
+                    }
+                    if !state.skippingLongLine { state.pendingData.append(data[cursor..<end]) }
+                    guard let newline else { break }
+                    cursor = newline + 1
+                    state.skippingLongLine = false
+                    let line = state.pendingData
+                    state.pendingData = Data()
+                    consumeLine(line, in: &state, fileURL: url, baseline: baseline)
+                }
             }
             let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
             state.modified = attributes?[.modificationDate] as? Date
@@ -361,59 +406,53 @@ public actor CodexRolloutTaskMonitor {
         }
     }
 
-    private func consumeCompleteLines(in state: inout FileState, fileURL: URL, baseline: Bool) {
-        var start = state.pendingData.startIndex
-        defer { state.pendingData.removeSubrange(..<start) }
-        while let newline = state.pendingData[start...].firstIndex(of: 0x0A) {
-            let line = state.pendingData[start..<newline]
-            start = newline + 1
-            guard !line.isEmpty,
-                  let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
-            if let tokenEvent = CodexLocalTokenUsageParser.parse(object: object) {
-                let delta = tokenUsageDelta(
-                    for: tokenEvent,
-                    previous: &state.lastCumulativeUsage
+    private func consumeLine(_ line: Data, in state: inout FileState, fileURL: URL, baseline: Bool) {
+        guard !line.isEmpty,
+              let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
+        if let tokenEvent = CodexLocalTokenUsageParser.parse(object: object) {
+            let delta = tokenUsageDelta(
+                for: tokenEvent,
+                previous: &state.lastCumulativeUsage
+            )
+            if calendar.isDate(tokenEvent.occurredAt, inSameDayAs: usageDay) {
+                usageDirty = true
+                state.todayUsage = state.todayUsage + delta
+            }
+            return
+        }
+        let events = CodexRolloutEventParser.parse(object: object, state: &state.parseState)
+        guard !baseline else { return }
+        if !pendingApprovals.isEmpty {
+            pendingApprovals = pendingApprovals.filter { id, pending in
+                pending.fileURL != fileURL || (state.parseState.isTurnActive
+                    && pending.event.turnID == state.parseState.currentTurnID
+                    && state.parseState.waitingApprovalCallIDs.contains(id))
+            }
+        }
+        for event in events {
+            guard event.occurredAt >= startedAt.addingTimeInterval(-1) else { continue }
+            if event.kind == .waitingForApproval,
+               let detail = event.detail,
+               detail.hasPrefix("approval-call:") {
+                let callID = String(detail.dropFirst("approval-call:".count))
+                let cleanEvent = CodexTaskEvent(
+                    kind: event.kind,
+                    threadID: event.threadID,
+                    turnID: event.turnID,
+                    title: event.title,
+                    occurredAt: event.occurredAt
                 )
-                if calendar.isDate(tokenEvent.occurredAt, inSameDayAs: usageDay) {
-                    usageDirty = true
-                    state.todayUsage = state.todayUsage + delta
+                pendingApprovals[callID] = PendingApproval(
+                    event: cleanEvent,
+                    fileURL: fileURL,
+                    deliverAfter: Date().addingTimeInterval(2.5)
+                )
+                Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(2500))
+                    await self?.checkApproval(callID)
                 }
-                continue
-            }
-            let events = CodexRolloutEventParser.parse(object: object, state: &state.parseState)
-            guard !baseline else { continue }
-            if !pendingApprovals.isEmpty {
-                pendingApprovals = pendingApprovals.filter { id, pending in
-                    pending.fileURL != fileURL || (state.parseState.isTurnActive
-                        && pending.event.turnID == state.parseState.currentTurnID
-                        && state.parseState.waitingApprovalCallIDs.contains(id))
-                }
-            }
-            for event in events {
-                guard event.occurredAt >= startedAt.addingTimeInterval(-1) else { continue }
-                if event.kind == .waitingForApproval,
-                   let detail = event.detail,
-                   detail.hasPrefix("approval-call:") {
-                    let callID = String(detail.dropFirst("approval-call:".count))
-                    let cleanEvent = CodexTaskEvent(
-                        kind: event.kind,
-                        threadID: event.threadID,
-                        turnID: event.turnID,
-                        title: event.title,
-                        occurredAt: event.occurredAt
-                    )
-                    pendingApprovals[callID] = PendingApproval(
-                        event: cleanEvent,
-                        fileURL: fileURL,
-                        deliverAfter: Date().addingTimeInterval(2.5)
-                    )
-                    Task { [weak self] in
-                        try? await Task.sleep(for: .milliseconds(2500))
-                        await self?.checkApproval(callID)
-                    }
-                } else {
-                    continuation.yield(event)
-                }
+            } else {
+                continuation.yield(event)
             }
         }
     }
@@ -439,10 +478,20 @@ public actor CodexRolloutTaskMonitor {
         var turns: [String: String] = [:]
         var updated: [String: Date] = [:]
         var byThreadID: [String: CodexTaskLiveState] = [:]
-        for url in trackedFileURLs {
-            guard let fileState = fileStates[url] else { continue }
-            let state = fileState.parseState
-            guard !state.isSubagent, state.isTurnActive else { continue }
+        // Include inactive siblings so a newer completion suppresses stale active logs.
+        let ids = Set(trackedFileURLs.compactMap { fileStates[$0]?.parseState.threadID })
+        for id in ids {
+            let winner = sources[id]?.compactMap { url -> (URL, CodexRolloutParseState)? in
+                guard let state = fileStates[url]?.parseState, !state.isSubagent else { return nil }
+                return (url, state)
+            }.max { lhs, rhs in
+                let a = lhs.1.lastActivity ?? .distantPast
+                let b = rhs.1.lastActivity ?? .distantPast
+                if a != b { return a < b }
+                if lhs.1.isTurnActive != rhs.1.isTurnActive { return lhs.1.isTurnActive }
+                return lhs.0.path < rhs.0.path
+            }
+            guard let state = winner?.1, state.isTurnActive else { continue }
             turns[state.threadID] = state.currentTurnID
             updated[state.threadID] = state.lastActivity
             let liveState: CodexTaskLiveState
@@ -453,11 +502,7 @@ public actor CodexRolloutTaskMonitor {
             } else {
                 liveState = .running
             }
-            if let existing = byThreadID[state.threadID] {
-                byThreadID[state.threadID] = preferredState(existing, liveState)
-            } else {
-                byThreadID[state.threadID] = liveState
-            }
+            byThreadID[state.threadID] = liveState
         }
         let threadStatus = CodexTaskStatusSnapshot(byThreadID: byThreadID, turnIDs: turns, updatedAt: updated)
         let summary = threadStatus.summary
@@ -466,20 +511,6 @@ public actor CodexRolloutTaskMonitor {
         lastThreadStatus = threadStatus
         statusContinuation.yield(summary)
         threadStatusContinuation.yield(threadStatus)
-    }
-
-    private func preferredState(
-        _ first: CodexTaskLiveState,
-        _ second: CodexTaskLiveState
-    ) -> CodexTaskLiveState {
-        func priority(_ state: CodexTaskLiveState) -> Int {
-            switch state {
-            case .running: 0
-            case .waitingForApproval: 1
-            case .waitingForInput: 2
-            }
-        }
-        return priority(second) > priority(first) ? second : first
     }
 
     private func tokenUsageDelta(

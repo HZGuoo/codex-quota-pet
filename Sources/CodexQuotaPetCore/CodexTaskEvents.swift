@@ -455,6 +455,11 @@ public enum CodexAppServerTaskEventParser {
                 state = .running
             }
             return CodexThreadTaskStatusUpdate(threadID: threadID, state: state, turnID: turnID)
+        case "turn/started":
+            guard let turn = params["turn"] as? [String: Any],
+                  let id = turn["id"] as? String,
+                  let thread = (params["threadId"] as? String) ?? (turn["threadId"] as? String) else { return nil }
+            return CodexThreadTaskStatusUpdate(threadID: thread, state: .running, turnID: id)
         case "turn/completed":
             guard let turn = params["turn"] as? [String: Any],
                   let threadID = (params["threadId"] as? String) ?? (turn["threadId"] as? String) else {

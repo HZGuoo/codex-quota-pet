@@ -345,6 +345,32 @@ struct CodexQuotaPetSelfTests {
         }
         passed += 1
 
+        try await runAsync("select newest sibling rollout after oversized line") {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let header = #"{"type":"session_meta","payload":{"id":"shared"}}"# + "\n"
+            let old = header + """
+            {"timestamp":"2026-08-15T01:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"old"}}
+            {"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"choice"}}
+            """ + "\n"
+            let new = header + String(repeating: "x", count: 9 * 1024 * 1024) + "\n" +
+                #"{"timestamp":"2026-08-15T02:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"new"}}"# + "\n"
+            try Data(old.utf8).write(to: directory.appendingPathComponent("a.jsonl"))
+            try Data(new.utf8).write(to: directory.appendingPathComponent("b.jsonl"))
+            let monitor = CodexRolloutTaskMonitor(sessionsURL: directory)
+            await monitor.start()
+            var iterator = monitor.threadStatusUpdates.makeAsyncIterator()
+            let snapshot = await iterator.next()
+            await monitor.stop()
+            try expect(snapshot?.turnIDs["shared"] == "new" && snapshot?.byThreadID["shared"] == .running,
+                       "take ID and state from the same newest log")
+            let params = Data(#"{"threadId":"shared","turn":{"id":"new"}}"#.utf8)
+            let update = CodexAppServerTaskEventParser.statusUpdate(CodexNotification(method: "turn/started", params: params))
+            try expect(update?.turnID == "new" && update?.state == .running, "explicit server start")
+        }
+        passed += 1
+
         try await runAsync("restore active checkpoints and consume a split log line") {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

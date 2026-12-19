@@ -1,3 +1,4 @@
+import Network
 import Combine
 import Foundation
 import ServiceManagement
@@ -50,6 +51,10 @@ final class QuotaStore: ObservableObject {
     private var cloudTask: Task<Void, Never>?
     private var connectionGeneration = 0
     private var restartPending = false
+    private var pathMonitor: NWPathMonitor?
+    private var offline = false
+    private var recoveryPending = false
+    private var serverTurns: [String: String] = [:]
     private var reconnectAttempt = 0
     private var inventoryChanges: Set<String> = []
     private var inventoryInFlight = false
@@ -119,6 +124,27 @@ final class QuotaStore: ObservableObject {
     func start() {
         guard !started else { return }
         started = true
+        let monitor = NWPathMonitor()
+        pathMonitor = monitor
+        monitor.pathUpdateHandler = { [weak self, weak monitor] path in
+            let unavailable = path.status == .unsatisfied
+            Task { @MainActor in
+                guard let self, let monitor, self.pathMonitor === monitor,
+                      unavailable != self.offline else { return }
+                self.offline = unavailable
+                self.reconnectTask?.cancel()
+                self.reconnectTask = nil
+                self.cancelBackgroundDataRefresh()
+                if unavailable {
+                    self.markFailure("网络不可用，连接恢复后将自动刷新")
+                } else {
+                    self.reconnectAttempt = 0
+                    if self.isRefreshing { self.recoveryPending = true }
+                    else { self.refresh() }
+                }
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "CodexQuotaPet.network"))
 
         eventTask = Task { [weak self] in
             guard let self else { return }
@@ -143,6 +169,9 @@ final class QuotaStore: ObservableObject {
                     guard old.byThreadID[id] != status.byThreadID[id] || old.turnIDs[id] != status.turnIDs[id]
                             || old.updatedAt[id] != status.updatedAt[id] else { continue }
                     if self.inventoryInFlight { self.inventoryChanges.insert(id) }
+                    if let server = self.serverTurns[id], server != old.turnIDs[id],
+                       status.turnIDs[id] == old.turnIDs[id] || status.turnIDs[id] == nil { continue }
+                    self.serverTurns[id] = nil
                     self.appServerInactiveThreadIDs.remove(id)
                     self.appServerTaskStatus.removeValue(forKey: id)
                 }
@@ -165,6 +194,11 @@ final class QuotaStore: ObservableObject {
 
     func stop() {
         started = false
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        offline = false
+        recoveryPending = false
+        serverTurns.removeAll()
         eventTask?.cancel()
         pollingTask?.cancel()
         reconnectTask?.cancel()
@@ -289,11 +323,14 @@ final class QuotaStore: ObservableObject {
     }
 
     private func connectAndRefresh() async {
-        guard started, !isRefreshing else { return }
+        guard started, !offline, !isRefreshing else { return }
         isRefreshing = true
         defer {
             isRefreshing = false
-            if restartPending && started { refresh() }
+            if (restartPending || recoveryPending) && started {
+                recoveryPending = false
+                refresh()
+            }
         }
         if restartPending {
             restartPending = false
@@ -314,7 +351,7 @@ final class QuotaStore: ObservableObject {
             }
             scheduleBackgroundDataRefresh()
             let snapshot = try await withSingleReadRetry { try await client.readRateLimits() }
-            guard !restartPending else { return }
+            guard !restartPending, !offline, started else { return }
             state = .current(snapshot)
             reconnectAttempt = 0
             reconnectTask?.cancel()
@@ -349,7 +386,7 @@ final class QuotaStore: ObservableObject {
     }
 
     private func scheduleBackgroundDataRefresh() {
-        guard started, connected, !restartPending else { return }
+        guard started, !offline, connected, !restartPending else { return }
         let generation = connectionGeneration
         if inventoryTask == nil {
             inventoryTask = Task { [weak self] in
@@ -437,7 +474,7 @@ final class QuotaStore: ObservableObject {
                 }
             }
             if let statusUpdate = CodexAppServerTaskEventParser.statusUpdate(notification) {
-                applyAppServerTaskStatus(statusUpdate)
+                applyAppServerTaskStatus(statusUpdate, startedTurn: notification.method == "turn/started")
             }
             if var taskEvent = CodexAppServerTaskEventParser.parse(notification) {
                 if taskEvent.turnID == nil, let turn = rolloutTaskStatus.turnIDs[taskEvent.threadID] {
@@ -482,10 +519,18 @@ final class QuotaStore: ObservableObject {
         )
     }
 
-    private func applyAppServerTaskStatus(_ update: CodexThreadTaskStatusUpdate) {
-        if let turn = update.turnID, let local = rolloutTaskStatus.turnIDs[update.threadID],
-           turn != local { return }
-        if update.state == nil, rolloutTaskStatus.byThreadID[update.threadID] != nil {
+    private func applyAppServerTaskStatus(_ update: CodexThreadTaskStatusUpdate, startedTurn: Bool) {
+        let id = update.threadID
+        // Only an explicit start may supersede a different local turn.
+        if startedTurn, let turn = update.turnID {
+            serverTurns[id] = turn
+        } else if let turn = update.turnID, let current = serverTurns[id] ?? rolloutTaskStatus.turnIDs[id],
+                  turn != current { return }
+        // An idle signal without a turn ID cannot close a newer server turn.
+        if update.state == nil, update.turnID == nil, serverTurns[id] != nil { return }
+        let matchesServer = serverTurns[id] != nil && serverTurns[id] == update.turnID
+        if update.state == nil, matchesServer { serverTurns[id] = nil }
+        if update.state == nil, !matchesServer, rolloutTaskStatus.byThreadID[id] != nil {
             // An unversioned idle signal cannot establish which local turn ended.
             // Drop any server overlay and wait for the log or a dated inventory.
             guard let turn = update.turnID else {
@@ -532,12 +577,14 @@ final class QuotaStore: ObservableObject {
             if appServerInactiveThreadIDs.contains(id) { inactive.insert(id) }
             else { inactive.remove(id) }
         }
+        serverTurns = serverTurns.filter { active[$0.key] != nil }
         appServerTaskStatus = active
         appServerInactiveThreadIDs = inactive
         publishMergedTaskStatus()
     }
 
     private func clearAppServerTaskStatus() {
+        serverTurns.removeAll()
         guard !appServerTaskStatus.isEmpty || !appServerInactiveThreadIDs.isEmpty else { return }
         appServerTaskStatus.removeAll()
         appServerInactiveThreadIDs.removeAll()
@@ -573,7 +620,7 @@ final class QuotaStore: ObservableObject {
     }
 
     private func scheduleReconnect() {
-        guard started, reconnectTask == nil else { return }
+        guard started, !offline, reconnectTask == nil else { return }
         let index = min(reconnectAttempt, Self.reconnectDelays.count - 1)
         let delay = Self.reconnectDelays[index]
         reconnectAttempt += 1
