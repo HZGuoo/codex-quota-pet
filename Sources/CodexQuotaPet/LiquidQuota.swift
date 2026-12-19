@@ -10,6 +10,10 @@ extension AuroraStyle {
     }
 }
 
+extension Notification.Name {
+    static let quotaPetDragMoved = Notification.Name("CodexQuotaPet.dragMoved")
+}
+
 struct LiquidQuota: NSViewRepresentable {
     let fraction: CGFloat
     let alertTint: Color?
@@ -36,7 +40,8 @@ final class WaterView: NSView {
     private let glow = CAGradientLayer()
     private var fraction: CGFloat = 0
     private var enabled = false
-    private var dragging = false
+    private var dragSample: (point: CGPoint, time: CFTimeInterval)?
+    private var motionEnabled = false
     private var period: CGFloat = 0
     private var lastSize = CGSize.zero
     private var amplitude: CGFloat = -1
@@ -71,6 +76,8 @@ final class WaterView: NSView {
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        NotificationCenter.default.removeObserver(self, name: .quotaPetDragMoved, object: window)
+        dragSample = nil
         super.viewWillMove(toWindow: newWindow)
     }
 
@@ -79,6 +86,8 @@ final class WaterView: NSView {
         if let window {
             NotificationCenter.default.addObserver(self, selector: #selector(refreshMotion),
                 name: NSWindow.didChangeOcclusionStateNotification, object: window)
+            NotificationCenter.default.addObserver(self, selector: #selector(dragMoved),
+                name: .quotaPetDragMoved, object: window)
         }
         refreshMotion()
     }
@@ -93,7 +102,12 @@ final class WaterView: NSView {
         let animate = enabled && self.enabled && previousDark != nil && lastSize != .zero
         self.fraction = fraction
         self.enabled = enabled
-        self.dragging = dragging
+        if dragging, dragSample == nil {
+            dragSample = (NSEvent.mouseLocation, CACurrentMediaTime())
+        } else if !dragging {
+            // Keep the last impulse running through release and gesture cancellation.
+            dragSample = nil
+        }
         if previousDark != dark || previousTint != tint {
             previousDark = dark
             previousTint = tint
@@ -165,13 +179,49 @@ final class WaterView: NSView {
         refreshMotion()
     }
 
+    // Leave enough time between impulses for the first peak to become visible.
+    @objc private func dragMoved() {
+        guard motionEnabled else { return }
+        let point = NSEvent.mouseLocation
+        let now = CACurrentMediaTime()
+        guard let previous = dragSample else {
+            dragSample = (point, now)
+            return
+        }
+        let elapsed = now - previous.time
+        let dx = point.x - previous.point.x
+        let dy = point.y - previous.point.y
+        guard elapsed >= 0.065, dx != 0 || dy != 0 else { return }
+        dragSample = (point, now)
+        let dt = min(elapsed, 0.1)
+        let tilt = 0.40 * tanh(dx / (dt * 440))
+        let lift = 3.5 * tanh(dy / (dt * 420))
+        rebound(container, key: "tilt", path: "transform.rotation.z", target: tilt)
+        for wave in [front, rear, rim] {
+            rebound(wave, key: "lift", path: "transform.translation.y", target: lift)
+        }
+    }
+
+    private func rebound(_ layer: CALayer, key: String, path: String, target: CGFloat) {
+        let current = (layer.presentation()?.value(forKeyPath: path) as? NSNumber)?.doubleValue ?? 0
+        let animation = CAKeyframeAnimation(keyPath: path)
+        animation.values = [current, target, -target * 0.68, target * 0.44, -target * 0.26, target * 0.13, -target * 0.05, 0]
+        animation.keyTimes = [0, 0.04, 0.21, 0.38, 0.55, 0.72, 0.88, 1]
+        animation.timingFunctions = [CAMediaTimingFunction(name: .easeOut)]
+            + Array(repeating: CAMediaTimingFunction(name: .easeInEaseOut), count: 6)
+        animation.duration = 1.5
+        layer.add(animation, forKey: key)
+    }
+
     @objc private func refreshMotion() {
         let running = enabled && period > 0 && fraction > 0 && fraction < 1
             && window?.occlusionState.contains(.visible) == true && !ProcessInfo.processInfo.isLowPowerModeEnabled
+        motionEnabled = running
+        if !running { container.removeAnimation(forKey: "tilt") }
         for wave in [front, rear, rim] {
             guard running else {
+                wave.removeAnimation(forKey: "lift")
                 wave.removeAnimation(forKey: "drift")
-                wave.removeAnimation(forKey: "tilt")
                 if !enabled { wave.removeAnimation(forKey: "level") }
                 continue
             }
@@ -183,13 +233,6 @@ final class WaterView: NSView {
                 drift.repeatCount = .infinity
                 wave.add(drift, forKey: "drift")
             }
-            if dragging && wave.animation(forKey: "tilt") == nil {
-                let tilt = CAKeyframeAnimation(keyPath: "transform.rotation.z")
-                tilt.values = [0, 0.065, 0, -0.065, 0]
-                tilt.duration = 0.75
-                tilt.repeatCount = .infinity
-                wave.add(tilt, forKey: "tilt")
-            } else if !dragging { wave.removeAnimation(forKey: "tilt") }
         }
         if !running { glow.removeAnimation(forKey: "light") }
         else if glow.animation(forKey: "light") == nil {

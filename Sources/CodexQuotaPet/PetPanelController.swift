@@ -114,6 +114,9 @@ final class PetPanelController: NSObject, NSWindowDelegate {
             x: startOrigin.x + pointer.x - startPointer.x,
             y: startOrigin.y + pointer.y - startPointer.y
         )
+        if compactOriginBeforeExpansion == nil {
+            NotificationCenter.default.post(name: .quotaPetDragMoved, object: panel)
+        }
         move(to: origin, panel: panel)
     }
 
