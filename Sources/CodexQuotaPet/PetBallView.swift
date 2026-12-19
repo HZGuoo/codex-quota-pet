@@ -7,8 +7,9 @@ extension Notification.Name {
 }
 
 struct PetBallView: View {
-    static let compactSize = CGSize(width: 60, height: 60)
-    static let expandedWidth: CGFloat = 276
+    static let compactSize = CGSize(width: 54, height: 54)
+    private static let designDiameter: CGFloat = 62
+    static let expandedWidth: CGFloat = (318 * compactSize.width / designDiameter).rounded()
 
     @ObservedObject var store: QuotaStore
     @Environment(\.colorScheme) private var colorScheme
@@ -99,210 +100,124 @@ struct PetBallView: View {
         }
     }
 
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @Environment(\.accessibilityReduceTransparency) private var solid
+    private var dark: Bool { colorScheme == .dark }
+    private var ink: Color { dark ? .white : Color(red: 0.01, green: 0.11, blue: 0.19) }
+    private var glass: Color { AuroraStyle.surface(for: colorScheme) }
+
     private var compactBall: some View {
-        ZStack {
-            Circle()
-                .fill(AuroraStyle.surface(for: colorScheme))
-            Circle()
-                .fill(.ultraThinMaterial)
-            Circle()
-                .fill(
-                    LinearGradient(
-                        colors: [
-                            AuroraStyle.accentBlue.opacity(colorScheme == .dark ? 0.22 : 0.30),
-                            Color.white.opacity(colorScheme == .dark ? 0.06 : 0.18),
-                            AuroraStyle.accentPurple.opacity(colorScheme == .dark ? 0.20 : 0.27)
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-            )
-            Circle()
-                .strokeBorder(
-                    Color.white.opacity(colorScheme == .dark ? 0.18 : 0.58),
-                    lineWidth: 0.6
-                )
-            compactQuotaRings
-            compactQuotaContent
+        let mode = store.settings.compactQuotaDisplayMode
+        let five = store.snapshot?.fiveHourWindow
+        let week = store.snapshot?.weeklyWindow
+        let ring = AuroraStyle.quotaTint(week, weekly: true, stale: store.state.isStale, dark: dark)
+        let active = store.taskStatus.hasActivity
+        let ringWidth: CGFloat = 4.2
+        let inset: CGFloat = 0.35
+        let track = dark ? Color(red: 0.26, green: 0.32, blue: 0.28)
+                         : Color(red: 0.79, green: 0.86, blue: 0.92)
+        return ZStack {
+            Circle().fill(.thinMaterial)
+            Circle().fill(glass.opacity(solid ? 1 : 0.76))
+            if mode != .weekly, let five {
+                LiquidQuota(fraction: CGFloat(five.remainingFraction),
+                            alertTint: store.state.isStale || five.remainingPercent < 20
+                                ? AuroraStyle.quotaTint(five, weekly: false, stale: store.state.isStale, dark: dark) : nil,
+                            dragging: dragging, visible: store.settings.showPet)
+                    // Measure the liquid inside the ring, overlapping its inner edge
+                    // slightly so antialiasing never opens a seam.
+                    .clipShape(Circle())
+                    .padding(week == nil ? 0 : ringWidth + inset - 0.5)
+            }
+            // Display mode selects the center content. The outer ring always tracks the week.
+            if let week {
+                Circle().strokeBorder(track, lineWidth: ringWidth).padding(inset)
+                Circle().trim(from: 0, to: CGFloat(week.remainingFraction))
+                    .stroke(week.remainingPercent < 20 || store.state.isStale
+                                ? AnyShapeStyle(ring) : AnyShapeStyle(AuroraStyle.badge), style: StrokeStyle(lineWidth: ringWidth, lineCap: .round))
+                    .rotationEffect(.degrees(-90)).padding(inset + ringWidth / 2)
+                    .animation(reduced ? nil : .easeInOut(duration: 0.6), value: week.remainingPercent)
+            }
+            Circle().strokeBorder(.white.opacity(dark ? 0.28 : 0.72), lineWidth: 0.45)
+            VStack(spacing: active ? 0 : 1) {
+                if mode == .both {
+                    quotaLine(five, weekly: false)
+                    quotaLine(week, weekly: true)
+                } else {
+                    Text(percentText(for: mode == .weekly ? week : five))
+                        .font(.system(size: 17, weight: .heavy, design: .rounded))
+                        .frame(width: 46, height: 20)
+                    periodLabel(mode == .weekly, size: 9)
+                }
+                if active {
+                    compactTaskStatus.frame(width: 32)
+                }
+            }
+            .lineLimit(1).minimumScaleFactor(0.65).monospacedDigit()
+            .foregroundStyle(ink)
         }
-        .frame(width: Self.compactSize.width, height: Self.compactSize.height)
+        // Scale the entire original layout, including text, strokes and wave amplitude.
+        .frame(width: Self.designDiameter, height: Self.designDiameter)
         .clipShape(Circle())
+        .scaleEffect(Self.compactSize.width / Self.designDiameter)
+        .frame(width: Self.compactSize.width, height: Self.compactSize.height)
         .help(petHelpText)
     }
 
-    @ViewBuilder
-    private var compactQuotaRings: some View {
-        switch store.settings.compactQuotaDisplayMode {
-        case .fiveHour:
-            compactProgressRing(
-                window: store.snapshot?.fiveHourWindow,
-                color: AuroraStyle.accentBlue,
-                lineWidth: 3.25,
-                inset: 4
-            )
-        case .weekly:
-            compactProgressRing(
-                window: store.snapshot?.weeklyWindow,
-                color: AuroraStyle.accentPurple,
-                lineWidth: 3.25,
-                inset: 4
-            )
-        case .both:
-            compactProgressRing(
-                window: store.snapshot?.fiveHourWindow,
-                color: AuroraStyle.accentBlue,
-                lineWidth: 2.5,
-                inset: 3.5
-            )
-            compactProgressRing(
-                window: store.snapshot?.weeklyWindow,
-                color: AuroraStyle.accentPurple,
-                lineWidth: 2.5,
-                inset: 7.5
-            )
-        }
+    private func periodLabel(_ weekly: Bool, size: CGFloat) -> some View {
+        return Text(weekly ? "7d" : "5h")
+            .font(.system(size: size, weight: .bold, design: .rounded))
+            .foregroundStyle(ink)
+            .padding(.horizontal, 1)
     }
 
-    private func compactProgressRing(
-        window: QuotaWindow?,
-        color: Color,
-        lineWidth: CGFloat,
-        inset: CGFloat
-    ) -> some View {
-        ZStack {
-            Circle()
-                .stroke(color.opacity(0.12), lineWidth: lineWidth)
-            Circle()
-                .trim(from: 0, to: CGFloat(window?.remainingPercent ?? 0) / 100)
-                .stroke(
-                    store.state.isStale || window == nil
-                        ? AnyShapeStyle(Color.gray)
-                        : AnyShapeStyle(color),
-                    style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
-                )
-                .rotationEffect(.degrees(-90))
-        }
-        .padding(inset)
-    }
-
-    @ViewBuilder
-    private var compactQuotaContent: some View {
-        switch store.settings.compactQuotaDisplayMode {
-        case .fiveHour:
-            compactSingleQuota(
-                title: "5h",
-                window: store.snapshot?.fiveHourWindow,
-                accent: AuroraStyle.accentBlue
-            )
-        case .weekly:
-            compactSingleQuota(
-                title: "7d",
-                window: store.snapshot?.weeklyWindow,
-                accent: AuroraStyle.accentPurple
-            )
-        case .both:
-            VStack(spacing: store.taskStatus.hasActivity ? 0 : 0.75) {
-                compactDualQuota(
-                    label: "5h",
-                    window: store.snapshot?.fiveHourWindow,
-                    accent: AuroraStyle.accentBlue
-                )
-                Rectangle()
-                    .fill(Color.secondary.opacity(0.18))
-                    .frame(width: 26, height: 0.5)
-                compactDualQuota(
-                    label: "7d",
-                    window: store.snapshot?.weeklyWindow,
-                    accent: AuroraStyle.accentPurple
-                )
-                if store.taskStatus.hasActivity {
-                    compactTaskStatus
-                }
-            }
-        }
-    }
-
-    private func compactSingleQuota(title: String, window: QuotaWindow?, accent: Color) -> some View {
-        VStack(spacing: 0) {
+    private func quotaLine(_ window: QuotaWindow?, weekly: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 1) {
             Text(percentText(for: window))
-                .font(.system(size: 17, weight: .bold, design: .rounded))
-                .foregroundStyle(statusColor(for: window?.remainingPercent))
-                .monospacedDigit()
-            Text(title)
-                .font(.system(size: 7.5, weight: .semibold, design: .rounded))
-                .foregroundStyle(accent)
-            if store.taskStatus.hasActivity {
-                compactTaskStatus
-            }
+                .font(.system(size: window?.remainingPercent == 100 ? 10 : 11.5, weight: .heavy, design: .rounded))
+            periodLabel(weekly, size: 7).fixedSize()
         }
-        .offset(y: store.taskStatus.hasActivity ? 1 : 2.5)
+        .frame(width: store.taskStatus.hasActivity && !weekly ? 42 : 44, height: 14)
     }
 
-    private func compactDualQuota(label: String, window: QuotaWindow?, accent: Color) -> some View {
-        VStack(spacing: -1) {
+    private func quotaWindowRow(title: String, window: QuotaWindow?, weekly: Bool) -> some View {
+        let tint = AuroraStyle.quotaTint(window, weekly: weekly, stale: store.state.isStale, dark: dark)
+        return VStack(alignment: .leading, spacing: 2) {
+            Label(title, systemImage: weekly ? "calendar" : "clock")
+                .font(.system(size: 11, weight: .semibold))
             Text(percentText(for: window))
-                .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                .foregroundStyle(statusColor(for: window?.remainingPercent))
-                .monospacedDigit()
-            Text(label)
-                .font(.system(size: 6.25, weight: .semibold, design: .rounded))
-                .foregroundStyle(accent)
-        }
-        .frame(height: 15.5)
-    }
-
-    private func quotaWindowRow(title: String, window: QuotaWindow?) -> some View {
-        VStack(spacing: 5) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                Spacer()
-                Text(percentText(for: window))
-                    .font(.system(size: 18, weight: .bold, design: .rounded))
-                    .foregroundStyle(statusColor(for: window?.remainingPercent))
-                    .monospacedDigit()
-            }
-            ProgressView(value: Double(window?.remainingPercent ?? 0), total: 100)
-                .tint(store.state.isStale || window == nil ? .gray : AuroraStyle.accent)
-            HStack(spacing: 4) {
-                Text(window.map { "已用 \($0.clampedUsedPercent)%" } ?? "暂无数据")
-                Spacer()
+                .font(.system(size: 23, weight: .bold, design: .rounded))
+                .foregroundStyle(tint).monospacedDigit()
+            ProgressView(value: Double(window?.remainingPercent ?? 0), total: 100).tint(store.state.isStale || (window?.remainingPercent ?? 0) < 20 ? tint : (weekly ? AuroraStyle.week : AuroraStyle.lagoon))
+            HStack(spacing: 2) {
                 if let reset = window?.resetDate {
-                    Image(systemName: "clock")
                     Text(reset, style: .relative)
                     Text("后重置")
+                } else {
+                    Text(window.map { "已用 \($0.clampedUsedPercent)%" } ?? "暂无数据")
                 }
-            }
-            .font(.caption2)
-            .foregroundStyle(.secondary)
+            }.font(.system(size: 10.5, weight: .medium)).foregroundStyle(ink.opacity(0.82)).lineLimit(1).minimumScaleFactor(0.93)
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 7)
-        .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(AuroraStyle.accent.opacity(0.055))
-        )
+        .padding(.horizontal, 8).padding(.vertical, 5).frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.white.opacity(dark ? 0.055 : 0.27), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(dark ? 0.2 : 0.66), lineWidth: 0.65))
+        .help(window.map { "已用 \($0.clampedUsedPercent)%" } ?? "暂无数据")
     }
 
     private var expandedCard: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 7) {
             HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Codex 剩余额度")
-                        .font(.headline)
-                    Text(store.snapshot?.planType?.uppercased() ?? "CHATGPT")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                if let icon = BrandIcon.templateImage {
+                    Image(nsImage: icon).renderingMode(.template).foregroundStyle(ink)
                 }
-                Spacer()
-                Text("双窗口")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
+                Text("Codex 剩余额度").font(.headline)
+                Text(store.snapshot?.planType?.uppercased() ?? "CHATGPT")
+                    .font(.caption2.bold()).padding(.horizontal, 7).padding(.vertical, 3)
+                    .foregroundStyle(AuroraStyle.badgeInk).background(AuroraStyle.badge, in: Capsule())
             }
-
-            VStack(spacing: 7) {
-                quotaWindowRow(title: "5 小时额度", window: store.snapshot?.fiveHourWindow)
-                quotaWindowRow(title: "周额度", window: store.snapshot?.weeklyWindow)
+            HStack(spacing: 6) {
+                quotaWindowRow(title: "5 小时额度", window: store.snapshot?.fiveHourWindow, weekly: false)
+                quotaWindowRow(title: "周额度", window: store.snapshot?.weeklyWindow, weekly: true)
             }
 
             TokenUsageCard(store: store.tokens, mode: store.settings.tokenUsageDisplayMode)
@@ -310,64 +225,80 @@ struct PetBallView: View {
             expandedTaskStatus
 
             HStack(spacing: 6) {
+                Circle().fill(store.state.isStale || store.snapshot == nil ? Color.orange : AuroraStyle.lagoon).frame(width: 6, height: 6)
                 Text(store.statusMessage)
                     .lineLimit(2)
                 if store.isRefreshing { ProgressView().controlSize(.small) }
                 Spacer(minLength: 4)
                 Text("单击收起")
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
             }
-            .font(.caption2)
+            .font(.system(size: 10.5))
             .foregroundStyle(store.state.isStale ? .orange : .secondary)
         }
-        .padding(14)
+        .padding(12)
         .frame(width: Self.expandedWidth)
         .fixedSize(horizontal: false, vertical: true)
-        .glassCard(cornerRadius: 18, shadowOpacity: 0.04)
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(AuroraStyle.accentPurple.opacity(0.32), lineWidth: 1)
-        )
+        .foregroundStyle(ink)
+        .background {
+            ZStack {
+                if !solid { MacGlassBackground(material: .popover) }
+                glass.opacity(solid ? 1 : (dark ? 0.78 : 0.63))
+                LinearGradient(colors: [AuroraStyle.ocean.opacity(0.16), .clear, AuroraStyle.lagoon.opacity(0.15)],
+                               startPoint: .topTrailing, endPoint: .bottomLeading)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .allowsHitTesting(false)
+        }
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .strokeBorder(.white.opacity(dark ? 0.22 : 0.84), lineWidth: 0.8))
     }
 
     private var compactTaskStatus: some View {
-        HStack(spacing: 2.5) {
-            if store.taskStatus.runningCount > 0 {
-                compactStatusItem(
-                    systemName: "bolt.fill",
-                    count: store.taskStatus.runningCount,
-                    color: AuroraStyle.accentBlue
-                )
-            }
-            if store.taskStatus.waitingApprovalCount > 0 {
-                compactStatusItem(
-                    systemName: "hand.raised.fill",
-                    count: store.taskStatus.waitingApprovalCount,
-                    color: .orange
-                )
-            }
-            if store.taskStatus.waitingInputCount > 0 {
-                compactStatusItem(
-                    systemName: "questionmark.bubble.fill",
-                    count: store.taskStatus.waitingInputCount,
-                    color: .purple
-                )
-            }
+        ViewThatFits(in: .horizontal) {
+            compactCounts(abbreviated: false).fixedSize()
+            compactCounts(abbreviated: true)
         }
         .frame(height: 9)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(taskStatusAccessibilityText)
     }
 
-    private func compactStatusItem(systemName: String, count: Int, color: Color) -> some View {
+    private func compactCounts(abbreviated: Bool) -> some View {
+        HStack(spacing: 1) {
+            if store.taskStatus.runningCount > 0 {
+                compactStatusItem(
+                    systemName: "bolt.fill",
+                    count: store.taskStatus.runningCount,
+                    abbreviated: abbreviated
+                )
+            }
+            if store.taskStatus.waitingApprovalCount > 0 {
+                compactStatusItem(
+                    systemName: "hand.raised.fill",
+                    count: store.taskStatus.waitingApprovalCount,
+                    abbreviated: abbreviated
+                )
+            }
+            if store.taskStatus.waitingInputCount > 0 {
+                compactStatusItem(
+                    systemName: "questionmark.bubble.fill",
+                    count: store.taskStatus.waitingInputCount,
+                    abbreviated: abbreviated
+                )
+            }
+        }
+    }
+
+    private func compactStatusItem(systemName: String, count: Int, abbreviated: Bool) -> some View {
         HStack(spacing: 0.5) {
             Image(systemName: systemName)
                 .font(.system(size: 5.5, weight: .bold))
-            Text(shortCount(count))
+            Text(abbreviated && count > 9 ? "+" : shortCount(count))
                 .font(.system(size: 6.5, weight: .bold, design: .rounded))
                 .monospacedDigit()
         }
-        .foregroundStyle(color)
+        .foregroundStyle(ink)
     }
 
     private var expandedTaskStatus: some View {
@@ -376,7 +307,7 @@ struct PetBallView: View {
                 title: "执行",
                 systemName: "bolt.fill",
                 count: store.taskStatus.runningCount,
-                color: AuroraStyle.accentBlue
+                color: AuroraStyle.accent
             )
             expandedStatusChip(
                 title: "待批准",
@@ -388,7 +319,7 @@ struct PetBallView: View {
                 title: "待输入",
                 systemName: "questionmark.bubble.fill",
                 count: store.taskStatus.waitingInputCount,
-                color: .purple
+                color: AuroraStyle.accent
             )
         }
     }
@@ -402,7 +333,7 @@ struct PetBallView: View {
         Button {
             CodexApplicationLauncher.activate()
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 Image(systemName: systemName)
                     .font(.system(size: 9, weight: .semibold))
                 Text(title)
@@ -411,18 +342,18 @@ struct PetBallView: View {
                     .fontWeight(.semibold)
                     .monospacedDigit()
             }
-            .font(.caption2)
-            .foregroundStyle(count > 0 ? color : .secondary)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 5)
+            .font(.system(size: 10.5, weight: .medium)).lineLimit(1)
+            .foregroundStyle(count > 0 ? color : ink.opacity(0.78))
+            .padding(.horizontal, 5)
+            .padding(.vertical, 6)
             .frame(maxWidth: .infinity)
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(count > 0 ? color.opacity(0.12) : AuroraStyle.accent.opacity(0.055))
+                    .fill(count > 0 ? color.opacity(0.12) : Color.white.opacity(dark ? 0.06 : 0.26))
             )
             .overlay {
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(AuroraStyle.accentPurple.opacity(0.16), lineWidth: 0.6)
+                    .strokeBorder(Color.white.opacity(dark ? 0.2 : 0.65), lineWidth: 0.6)
             }
         }
         .buttonStyle(TaskStatusChipButtonStyle())
@@ -465,12 +396,7 @@ struct PetBallView: View {
         window.map { "\($0.remainingPercent)%" } ?? "--"
     }
 
-    private func statusColor(for remaining: Int?) -> Color {
-        guard !store.state.isStale, let remaining else { return .gray }
-        if remaining >= 60 { return .green }
-        if remaining >= 30 { return .orange }
-        return .red
-    }
+
 }
 
 private struct TaskStatusChipButtonStyle: ButtonStyle {

@@ -4,149 +4,58 @@ import CodexQuotaPetCore
 struct TokenUsageCard: View {
     @ObservedObject var store: TokenDisplayStore
     let mode: TokenUsageDisplayMode
+    private let chartHeight: CGFloat = 58
     @State private var hoveredTokenDay: Date?
 
-    @ViewBuilder
     var body: some View {
-        switch mode {
-        case .today:
-            todayTokenUsageCard
-        case .last30Days:
-            recentTokenUsageCard
-        }
-    }
-
-    private var todayTokenUsageCard: some View {
-        let initialized = store.today != nil
         let days = completedCloudTokenDays
-        let total = store.today ?? 0
-        let maximum = max(1, days.map(\.usage.totalTokens).max() ?? 0)
-        let selectedDay = hoveredTokenDay.flatMap { selected in
-            days.first(where: { $0.day == selected })
-        }
-
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("当天 Token")
-                        .font(.caption.weight(.semibold))
-                    Text("本地实时 · 00:00 至今")
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                VStack(alignment: .trailing, spacing: -1) {
-                    Text(initialized ? tokenCountText(total) : "--")
-                        .font(.system(size: 19, weight: .bold, design: .rounded))
-                        .foregroundStyle(AuroraStyle.accentBlue)
-                        .monospacedDigit()
-                    Text("tokens")
-                        .font(.system(size: 8.5))
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            HStack {
-                if let selectedDay {
-                    Text("云端 \(tokenDayText(selectedDay.day))  \(tokenCountText(selectedDay.usage.totalTokens))")
-                        .foregroundStyle(AuroraStyle.accentPurple)
-                } else {
-                    Text(todayTokenStatusText(initialized: initialized, total: total))
-                        .foregroundStyle(store.unavailable ? Color.orange : Color.secondary)
-                }
-                Spacer()
-            }
-            .font(.system(size: 9.5, weight: .medium))
-            .monospacedDigit()
-
-            tokenUsageBars(days: days, maximum: maximum)
-
-            tokenUsageDateAxis(days: days)
-
-            Spacer(minLength: 0)
-        }
-        .padding(9)
-        .frame(height: 142, alignment: .top)
-        .background(tokenCardBackground)
-        .overlay(tokenCardBorder)
-        .onDisappear { hoveredTokenDay = nil }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(
-            initialized
-                ? "当天本地实时 Token 总量 \(total)，图表为云端最近 30 天用量"
-                : "正在读取当天本地 Token 使用"
-        )
-    }
-
-    private var recentTokenUsageCard: some View {
-        let days = completedCloudTokenDays
-        let initialized = store.cloud != nil
-        let total = days.reduce(CodexTokenUsage.zero) { $0 + $1.usage }.totalTokens
-        let average = days.isEmpty ? 0 : total / Int64(days.count)
+        let today = mode == .today
+        let ready = today ? store.today != nil : store.cloud != nil
+        let total = today ? (store.today ?? 0) : days.reduce(CodexTokenUsage.zero) { $0 + $1.usage }.totalTokens
         let peak = days.map(\.usage.totalTokens).max() ?? 0
-        let maximum = max(1, peak)
-        let selectedDay = hoveredTokenDay.flatMap { selected in
-            days.first(where: { $0.day == selected })
-        }
-
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("最近 30 天 Token")
-                        .font(.caption.weight(.semibold))
-                    Text("Codex 云端每日总量")
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(.secondary)
+        let average = days.isEmpty ? 0 : total / Int64(days.count)
+        let selected = days.first { $0.day == hoveredTokenDay }
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(today ? "当天 Token" : "近 30 天 Token").font(.subheadline.bold())
+                    Text(today ? "本地实时" : "云端总量").foregroundStyle(.secondary).font(.caption)
                 }
                 Spacer()
-                VStack(alignment: .trailing, spacing: -1) {
-                    Text(initialized ? tokenCountText(total) : "--")
-                        .font(.system(size: 19, weight: .bold, design: .rounded))
-                        .foregroundStyle(AuroraStyle.accentBlue)
+                Text(ready ? tokenCountText(total) : "--")
+                    .font(.system(size: 20, weight: .bold, design: .rounded)).monospacedDigit()
+            }
+            Divider()
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Image(systemName: "chart.bar.fill").frame(width: 14)
+                    Text(historyCaption(selected: selected, today: today, average: average, peak: peak))
                         .monospacedDigit()
-                    Text("tokens")
-                        .font(.system(size: 8.5))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(store.unavailable && selected == nil ? Color.orange : .primary)
                 }
-            }
-
-            HStack {
-                if let selectedDay {
-                    Text("\(tokenDayText(selectedDay.day))  \(tokenCountText(selectedDay.usage.totalTokens))")
-                        .foregroundStyle(AuroraStyle.accentPurple)
-                } else {
-                    Text(recentTokenStatusText(initialized: initialized))
-                        .foregroundStyle(store.unavailable ? Color.orange : Color.secondary)
-                }
-                Spacer()
-            }
-            .font(.system(size: 9.5, weight: .medium))
-            .monospacedDigit()
-
-            tokenUsageBars(days: days, maximum: maximum)
-
-            tokenUsageDateAxis(days: days)
-
-            HStack {
-                Text("日均 \(initialized ? tokenCountText(average) : "--")")
-                Spacer()
-                Text("峰值 \(initialized ? tokenCountText(peak) : "--")")
-            }
-            .font(.system(size: 9.5, weight: .medium))
-            .foregroundStyle(.secondary)
-            .monospacedDigit()
+                .font(.system(size: 12, weight: .semibold))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(height: 16)
+                tokenUsageBars(days: days, maximum: max(1, peak))
+                    .padding(.top, 5)
+                tokenUsageDateAxis(days: days).frame(height: 14)
+            }.font(.caption.weight(.medium)).frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(9)
-        .frame(height: 142, alignment: .top)
-        .background(tokenCardBackground)
-        .overlay(tokenCardBorder)
+        .lineLimit(1).padding(8)
+        .frame(height: 153)
+        .background(tokenCardBackground).overlay(tokenCardBorder)
         .onDisappear { hoveredTokenDay = nil }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(
-            initialized
-                ? "最近 30 个完整自然日 Token 共 \(total)，日均 \(average)，峰值 \(peak)"
-                : "正在同步最近 30 天云端 Token 使用"
-        )
+        .accessibilityHint(Text(today ? todayTokenStatusText(initialized: ready, total: total) : recentTokenStatusText(initialized: ready)))
+    }
+
+    private func historyCaption(selected: CodexDailyTokenUsage?, today: Bool, average: Int64, peak: Int64) -> String {
+        if let selected {
+            return "\(tokenDayText(selected.day)) · \(tokenCountText(selected.usage.totalTokens))"
+        }
+        if store.unavailable { return "云端图表暂不可用" }
+        if store.cloud == nil { return "正在同步云端图表…" }
+        return today ? "云端近 30 天" : "日均 \(tokenCountText(average)) · 峰值 \(tokenCountText(peak))"
     }
 
     private var completedCloudTokenDays: [CodexDailyTokenUsage] {
@@ -188,16 +97,17 @@ struct TokenUsageCard: View {
                 RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                     .fill(
                         isHovered
-                            ? AuroraStyle.accentPurple
-                            : AuroraStyle.accentBlue.opacity(day.usage.totalTokens > 0 ? 0.88 : 0.15)
+                            ? AnyShapeStyle(AuroraStyle.accent)
+                            : AnyShapeStyle(AuroraStyle.tide.opacity(day.usage.totalTokens > 0 ? 1 : 0.18))
                     )
                     .frame(maxWidth: .infinity)
                     .frame(
                         height: max(
                             2,
-                            39 * CGFloat(day.usage.totalTokens) / CGFloat(maximum)
+                            chartHeight * CGFloat(day.usage.totalTokens) / CGFloat(maximum)
                         )
                     )
+                    .frame(height: chartHeight, alignment: .bottom)
                     .contentShape(Rectangle())
                     .onHover { hovering in
                         if hovering {
@@ -208,7 +118,7 @@ struct TokenUsageCard: View {
                     }
             }
         }
-        .frame(height: 39, alignment: .bottom)
+        .frame(height: chartHeight, alignment: .bottom)
     }
 
     @ViewBuilder
@@ -221,8 +131,8 @@ struct TokenUsageCard: View {
                 Spacer()
                 Text(tokenDayText(last.day))
             }
-            .font(.system(size: 8.5))
-            .foregroundStyle(.tertiary)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(Color.primary.opacity(0.8))
             .monospacedDigit()
         }
     }
@@ -232,8 +142,8 @@ struct TokenUsageCard: View {
             .fill(
                 LinearGradient(
                     colors: [
-                        AuroraStyle.accentBlue.opacity(0.065),
-                        AuroraStyle.accentPurple.opacity(0.055)
+                        Color.white.opacity(0.18),
+                        AuroraStyle.lagoon.opacity(0.045)
                     ],
                     startPoint: .leading,
                     endPoint: .trailing
@@ -243,7 +153,7 @@ struct TokenUsageCard: View {
 
     private var tokenCardBorder: some View {
         RoundedRectangle(cornerRadius: 9, style: .continuous)
-            .strokeBorder(AuroraStyle.accentPurple.opacity(0.16), lineWidth: 0.6)
+            .strokeBorder(Color.white.opacity(0.48), lineWidth: 0.6)
     }
 
     private func tokenCountText(_ count: Int64) -> String {

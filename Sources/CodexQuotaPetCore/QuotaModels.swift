@@ -7,6 +7,7 @@ public struct QuotaWindow: Codable, Equatable, Sendable {
 
     public var clampedUsedPercent: Int { min(100, max(0, usedPercent)) }
     public var remainingPercent: Int { 100 - clampedUsedPercent }
+    public var remainingFraction: Double { Double(remainingPercent) / 100 }
     public var resetDate: Date? { resetsAt.map { Date(timeIntervalSince1970: TimeInterval($0)) } }
 }
 

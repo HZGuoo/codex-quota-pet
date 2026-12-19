@@ -3,6 +3,7 @@ import SwiftUI
 import CodexQuotaPetCore
 
 struct MenuBarView: View {
+    @Environment(\.colorScheme) private var scheme
     @ObservedObject var store: QuotaStore
 
     var body: some View {
@@ -30,8 +31,8 @@ struct MenuBarView: View {
                 Circle().fill(
                     LinearGradient(
                         colors: [
-                            AuroraStyle.accentBlue.opacity(0.20),
-                            AuroraStyle.accentPurple.opacity(0.16)
+                            AuroraStyle.ocean.opacity(0.20),
+                            AuroraStyle.lagoon.opacity(0.16)
                         ],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
@@ -61,10 +62,11 @@ struct MenuBarView: View {
                     .lineLimit(2)
             }
             Spacer()
-            Text(store.remainingPercent.map { "\($0)%" } ?? "--")
-                .font(.system(size: 25, weight: .bold, design: .rounded))
-                .foregroundStyle(statusColor)
-                .monospacedDigit()
+            if let plan = store.snapshot?.planType {
+                Text(plan.uppercased()).font(.caption.bold())
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .foregroundStyle(AuroraStyle.badgeInk).background(AuroraStyle.badge, in: Capsule())
+            }
         }
     }
 
@@ -72,15 +74,8 @@ struct MenuBarView: View {
     private var quotaDetails: some View {
         if let snapshot = store.snapshot {
             VStack(alignment: .leading, spacing: 9) {
-                HStack {
-                    Text("套餐")
-                    Spacer()
-                    Text(snapshot.planType?.uppercased() ?? "未知")
-                }
-                .font(.caption)
-
-                quotaWindowRow(title: "5 小时额度", window: snapshot.fiveHourWindow)
-                quotaWindowRow(title: "周额度", window: snapshot.weeklyWindow)
+                quotaWindowRow(title: "5 小时额度", window: snapshot.fiveHourWindow, weekly: false)
+                quotaWindowRow(title: "周额度", window: snapshot.weeklyWindow, weekly: true)
 
                 HStack {
                     Text("更新于")
@@ -203,13 +198,6 @@ struct MenuBarView: View {
         store.settings.proxySummary
     }
 
-    private var statusColor: Color {
-        guard !store.state.isStale, let remaining = store.remainingPercent else { return .gray }
-        if remaining >= 60 { return .green }
-        if remaining >= 30 { return .orange }
-        return .red
-    }
-
     private func openSettings() {
         let menuWindow = NSApp.keyWindow
         menuWindow?.orderOut(nil)
@@ -218,36 +206,35 @@ struct MenuBarView: View {
         }
     }
 
-    private func quotaWindowRow(title: String, window: QuotaWindow?) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(.caption.weight(.medium))
-                HStack(spacing: 4) {
-                    Text(window.map { "已用 \($0.clampedUsedPercent)%" } ?? "暂无数据")
-                    if let reset = window?.resetDate {
-                        Text("·")
-                        Text(reset, style: .relative)
-                        Text("后重置")
+    private func quotaWindowRow(title: String, window: QuotaWindow?, weekly: Bool) -> some View {
+        let tint = AuroraStyle.quotaTint(window, weekly: weekly, stale: store.state.isStale, dark: scheme == .dark)
+        return VStack(spacing: 3) {
+            HStack {
+                Image(systemName: weekly ? "calendar" : "clock").foregroundStyle(tint)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .font(.caption.weight(.medium))
+                    HStack(spacing: 4) {
+                        Text(window.map { "已用 \($0.clampedUsedPercent)%" } ?? "暂无数据")
+                        if let reset = window?.resetDate {
+                            Text("·")
+                            Text(reset, style: .relative)
+                            Text("后重置")
+                        }
                     }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
                 }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+                Spacer()
+                Text(window.map { "剩余 \($0.remainingPercent)%" } ?? "--")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(tint)
+                    .monospacedDigit()
             }
-            Spacer()
-            Text(window.map { "剩余 \($0.remainingPercent)%" } ?? "--")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(statusColor(for: window?.remainingPercent))
-                .monospacedDigit()
+            ProgressView(value: Double(window?.remainingPercent ?? 0), total: 100).tint(store.state.isStale || (window?.remainingPercent ?? 0) < 20 ? tint : (weekly ? AuroraStyle.week : AuroraStyle.lagoon))
         }
     }
 
-    private func statusColor(for remaining: Int?) -> Color {
-        guard !store.state.isStale, let remaining else { return .gray }
-        if remaining >= 60 { return .green }
-        if remaining >= 30 { return .orange }
-        return .red
-    }
 }
 
 private struct MenuBarWindowConfigurator: NSViewRepresentable {

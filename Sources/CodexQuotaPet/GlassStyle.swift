@@ -2,14 +2,43 @@ import AppKit
 import SwiftUI
 
 enum AuroraStyle {
-    static let accent = Color(red: 0.42, green: 0.35, blue: 0.87)
-    static let accentBlue = Color(red: 0.28, green: 0.65, blue: 0.96)
-    static let accentPurple = Color(red: 0.65, green: 0.42, blue: 0.94)
+    private static func adaptive(_ light: Int, _ dark: Int) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let rgb = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+            return NSColor(srgbRed: CGFloat(rgb >> 16) / 255,
+                           green: CGFloat((rgb >> 8) & 255) / 255,
+                           blue: CGFloat(rgb & 255) / 255, alpha: 1)
+        })
+    }
+
+    // Original v0.2.9 accentBlue, kept at its source precision.
+    private static func classicBlue(dark: Int) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
+                return NSColor(srgbRed: CGFloat(dark >> 16) / 255,
+                               green: CGFloat((dark >> 8) & 255) / 255,
+                               blue: CGFloat(dark & 255) / 255, alpha: 1)
+            }
+            return NSColor(srgbRed: 0.28, green: 0.65, blue: 0.96, alpha: 1)
+        })
+    }
+
+    static let accent = adaptive(0x175D99, 0xB2F9C5)
+    static let ocean = adaptive(0x308ADA, 0x71D794)
+    static let lagoon = classicBlue(dark: 0xADF5BF)
+    static let week = classicBlue(dark: 0xFFE199)
+    static let tide = LinearGradient(colors: [lagoon, ocean], startPoint: .topLeading, endPoint: .bottomTrailing)
+    static let badge = LinearGradient(colors: [week, classicBlue(dark: 0xEDC878)],
+                                      startPoint: .leading, endPoint: .trailing)
+    static let badgeInk = adaptive(0x082640, 0x202D27)
+    static let highlight = adaptive(0xB1E2FF, 0x9BFFBB)
+    static let depth = classicBlue(dark: 0x31B77B)
+    static let foam = adaptive(0xD4EEFF, 0xCDFFDB)
 
     static func surface(for colorScheme: ColorScheme) -> Color {
         colorScheme == .dark
-            ? Color(red: 0.14, green: 0.14, blue: 0.20).opacity(0.72)
-            : Color(red: 0.965, green: 0.973, blue: 1.0).opacity(0.72)
+            ? Color(red: 0.085, green: 0.115, blue: 0.102)
+            : Color(red: 0.965, green: 0.973, blue: 1)
     }
 }
 
@@ -41,26 +70,19 @@ struct AuroraBackdrop: View {
         ZStack {
             MacGlassBackground(material: material)
             LinearGradient(
-                colors: colorScheme == .dark
-                    ? [
-                        Color(red: 0.13, green: 0.16, blue: 0.25).opacity(0.84),
-                        Color(red: 0.17, green: 0.13, blue: 0.24).opacity(0.72)
-                    ]
-                    : [
-                        Color(red: 0.92, green: 0.97, blue: 1.0).opacity(0.82),
-                        Color(red: 0.97, green: 0.93, blue: 1.0).opacity(0.68)
-                    ],
+                colors: [AuroraStyle.surface(for: colorScheme).opacity(0.82),
+                         AuroraStyle.surface(for: colorScheme).opacity(0.64)],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
             RadialGradient(
-                colors: [AuroraStyle.accentBlue.opacity(colorScheme == .dark ? 0.11 : 0.16), .clear],
+                colors: [AuroraStyle.ocean.opacity(colorScheme == .dark ? 0.11 : 0.16), .clear],
                 center: .topLeading,
                 startRadius: 0,
                 endRadius: 340
             )
             RadialGradient(
-                colors: [AuroraStyle.accentPurple.opacity(colorScheme == .dark ? 0.10 : 0.14), .clear],
+                colors: [AuroraStyle.lagoon.opacity(colorScheme == .dark ? 0.10 : 0.14), .clear],
                 center: .bottomTrailing,
                 startRadius: 0,
                 endRadius: 320
@@ -78,15 +100,15 @@ struct GlassCardBackground: View {
 
     var body: some View {
         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            .fill(.thinMaterial)
+            .fill(.ultraThinMaterial)
             .overlay {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(
                         LinearGradient(
                             colors: [
-                                AuroraStyle.surface(for: colorScheme),
-                                AuroraStyle.accentBlue.opacity(colorScheme == .dark ? 0.025 : 0.045),
-                                AuroraStyle.accentPurple.opacity(colorScheme == .dark ? 0.035 : 0.055)
+                                AuroraStyle.surface(for: colorScheme).opacity(0.72),
+                                AuroraStyle.ocean.opacity(colorScheme == .dark ? 0.13 : 0.16),
+                                AuroraStyle.lagoon.opacity(0.12)
                             ],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
@@ -97,7 +119,7 @@ struct GlassCardBackground: View {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(
                         colorScheme == .dark
-                            ? AuroraStyle.accentPurple.opacity(0.18)
+                            ? AuroraStyle.lagoon.opacity(0.18)
                             : Color.white.opacity(0.78),
                         lineWidth: 0.8
                     )

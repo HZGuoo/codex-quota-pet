@@ -47,6 +47,21 @@ struct CodexQuotaPetSelfTests {
         }
         passed += 1
 
+        try run("Plus compact modes and 101 distinct water levels") {
+            for mode in CompactQuotaDisplayMode.allCases {
+                let data = try JSONEncoder().encode(AppSettings(compactQuotaDisplayMode: mode))
+                let saved = try JSONDecoder().decode(AppSettings.self, from: data)
+                try expect(saved.compactQuotaDisplayMode == mode, "restore selected quota mode")
+            }
+            for level in 0...100 {
+                let data = Data(#"{"rateLimits":{"planType":"plus","primary":{"usedPercent":\#(100-level),"windowDurationMins":300},"secondary":{"usedPercent":42,"windowDurationMins":10080}}}"#.utf8)
+                let snapshot = try QuotaSnapshot.decode(from: data)
+                try expect(snapshot.fiveHourWindow?.remainingFraction == Double(level) / 100, "exact level")
+                try expect(snapshot.weeklyWindow?.remainingPercent == 58, "independent weekly ring")
+            }
+        }
+        passed += 1
+
         try run("versioned app-server fixtures") {
             let sourceFile = URL(fileURLWithPath: #filePath)
             let root = sourceFile
