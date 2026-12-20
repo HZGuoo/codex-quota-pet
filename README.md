@@ -62,7 +62,7 @@ as of September 2026. Upstream features can change.
 - Deep links back to the matching Codex conversation when supported
 - Draggable, expandable, always-on-top quota orb with optional click-through
 - HTTP and SOCKS5 proxy modes that do not silently fall back to a direct connection
-- Manual GitHub release update check
+- Manual and optional daily Sparkle checks via GitHub Releases. Install 0.3.2 manually once. Homebrew users can keep daily checks off and use brew upgrade.
 - Reusable Swift API plus JSON and CSV CLI export
 - No authentication-token access and no project-owned backend
 

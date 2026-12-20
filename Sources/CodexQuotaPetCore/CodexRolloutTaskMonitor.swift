@@ -51,7 +51,14 @@ public actor CodexRolloutTaskMonitor {
 
     private let cacheURL: URL?
     private var watcher: SessionWatcher?
-    private var cacheDirty = false
+    private var dirtyFiles: Set<URL> = []
+    private var dirtyThreads: Set<String> = []
+    private var totalUsage = CodexTokenUsage.zero
+    private var journalBytes = 0
+    private struct Change: Codable {
+        let key: String
+        let record: Checkpoint?
+    }
     private var nextCacheWrite = Date.distantPast
 
     private let continuation: AsyncStream<CodexTaskEvent>.Continuation
@@ -125,7 +132,7 @@ public actor CodexRolloutTaskMonitor {
         pollingTask = Task { [weak self] in
             while !Task.isCancelled {
                 let delay = await self?.pollDelay(pollInterval) ?? pollInterval
-                try? await Task.sleep(for: .seconds(delay))
+                try? await Task.sleep(for: .seconds(delay), tolerance: .milliseconds(delay >= 10 ? 500 : 0))
                 guard !Task.isCancelled else { return }
                 await self?.scan(forceFileDiscovery: false)
             }
@@ -139,7 +146,10 @@ public actor CodexRolloutTaskMonitor {
         missingFiles.removeAll()
         sources.removeAll()
         saveCheckpoints()
+        dirtyFiles.removeAll()
         fileStates.removeAll()
+        dirtyThreads.removeAll()
+        totalUsage = .zero
         trackedFileURLs.removeAll()
         nextFileDiscoveryAt = .distantPast
         pendingApprovals.removeAll()
@@ -167,7 +177,9 @@ public actor CodexRolloutTaskMonitor {
         guard pollingTask != nil else { return }
         let changed = Set(paths.filter { $0.hasPrefix(sessionsURL.path + "/") }
             .map { URL(fileURLWithPath: $0) })
-        trackedFileURLs.formUnion(changed)
+        for url in changed where trackedFileURLs.insert(url).inserted {
+            if let id = fileStates[url]?.parseState.threadID { dirtyThreads.insert(id) }
+        }
         scan(forceFileDiscovery: changed.isEmpty, changed: changed)
     }
 
@@ -206,14 +218,16 @@ public actor CodexRolloutTaskMonitor {
     }
 
     private func saveCheckpoints() {
-        guard cacheDirty, let cacheURL else { return }
+        guard !dirtyFiles.isEmpty, let cacheURL else { return }
         nextCacheWrite = Date().addingTimeInterval(60)
-        var records: [String: Checkpoint] = [:]
-        for (url, state) in fileStates {
-            guard !state.skippingLongLine, let modified = state.modified, let inode = state.inode,
-                  let hash = state.boundaryHash else { continue }
+        let journal = cacheURL.appendingPathExtension("changes")
+        let compact = journalBytes >= 512 * 1024 || !FileManager.default.fileExists(atPath: cacheURL.path)
+        func checkpoint(_ url: URL) -> Checkpoint? {
+            guard let state = fileStates[url], !state.skippingLongLine,
+                  let modified = state.modified, let inode = state.inode,
+                  let hash = state.boundaryHash else { return nil }
             let parsed = state.parseState
-            records[cacheKey(url)] = Checkpoint(modified: modified, inode: inode, boundaryHash: hash,
+            return Checkpoint(modified: modified, inode: inode, boundaryHash: hash,
                 active: parsed.isTurnActive, turn: parsed.currentTurnID, activity: parsed.lastActivity,
                 approvals: parsed.waitingApprovalCallIDs, inputs: parsed.waitingInputCallIDs,
                 offset: state.offset - UInt64(state.pendingData.count),
@@ -223,16 +237,49 @@ public actor CodexRolloutTaskMonitor {
         do {
             try FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try JSONEncoder().encode(records).write(to: cacheURL, options: .atomic)
-            cacheDirty = false
-        } catch { /* The next startup can rebuild from the original logs. */ }
+            let encoder = JSONEncoder()
+            if compact {
+                var records: [String: Checkpoint] = [:]
+                for url in fileStates.keys { records[cacheKey(url)] = checkpoint(url) }
+                // Drop the journal first. A crash leaves an older, validated baseline.
+                try Data().write(to: journal, options: .atomic)
+                try encoder.encode(records).write(to: cacheURL, options: .atomic)
+                journalBytes = 0
+            } else {
+                let changes = dirtyFiles.map { Change(key: cacheKey($0), record: checkpoint($0)) }
+                var batch = try encoder.encode(changes)
+                batch.append(10)
+                if !FileManager.default.fileExists(atPath: journal.path) {
+                    try Data().write(to: journal, options: .atomic)
+                }
+                let handle = try FileHandle(forWritingTo: journal)
+                defer { try? handle.close() }
+                try handle.seekToEnd()
+                try handle.write(contentsOf: batch)
+                journalBytes += batch.count
+            }
+            dirtyFiles.removeAll()
+        } catch { journalBytes = 512 * 1024 }
     }
 
     private func baselineExistingFiles() {
         fileStates.removeAll()
+        dirtyThreads.removeAll()
+        totalUsage = .zero
         trackedFileURLs.removeAll()
-        let records = cacheURL.flatMap { try? Data(contentsOf: $0) }
+        var records = cacheURL.flatMap { try? Data(contentsOf: $0) }
             .flatMap { try? JSONDecoder().decode([String: Checkpoint].self, from: $0) } ?? [:]
+        if let data = cacheURL.flatMap({ try? Data(contentsOf: $0.appendingPathExtension("changes")) }) {
+            journalBytes = data.count
+            for line in data.split(separator: 10) {
+                guard let batch = try? JSONDecoder().decode([Change].self, from: Data(line)) else {
+                    journalBytes = 512 * 1024
+                    break
+                }
+                for change in batch { records[change.key] = change.record }
+            }
+            if data.last != nil && data.last != 10 { journalBytes = 512 * 1024 }
+        }
         let recentThreshold = Date().addingTimeInterval(-Self.recentFileGraceInterval)
         for file in rolloutFiles().sorted(by: { $0.modifiedAt > $1.modifiedAt }) {
             let restored = records[cacheKey(file.url)].flatMap { restore($0, for: file) }
@@ -246,6 +293,7 @@ public actor CodexRolloutTaskMonitor {
             }
         }
         for (url, state) in fileStates {
+            totalUsage = totalUsage + state.todayUsage
             sources[state.parseState.threadID, default: []].insert(url)
         }
         saveCheckpoints()
@@ -257,6 +305,7 @@ public actor CodexRolloutTaskMonitor {
         let didChangeUsageDay = !calendar.isDate(currentDay, inSameDayAs: usageDay)
         if didChangeUsageDay {
             usageDirty = true
+            totalUsage = .zero
             usageDay = currentDay
             for url in fileStates.keys {
                 fileStates[url]?.todayUsage = .zero
@@ -268,6 +317,23 @@ public actor CodexRolloutTaskMonitor {
 
         let files = discover ? trackedFileURLs : (changed ?? trackedFileURLs)
         for url in files {
+            let before = fileStates[url]?.todayUsage ?? .zero
+            let priorID = fileStates[url]?.parseState.threadID
+            var needsStatus = true
+            defer {
+                let after = fileStates[url]?.todayUsage ?? .zero
+                if before != after {
+                    totalUsage = CodexTokenUsage(
+                        inputTokens: totalUsage.inputTokens - before.inputTokens + after.inputTokens,
+                        outputTokens: totalUsage.outputTokens - before.outputTokens + after.outputTokens,
+                        totalTokens: totalUsage.totalTokens - before.totalTokens + after.totalTokens)
+                    usageDirty = true
+                }
+                if needsStatus {
+                    if let priorID { dirtyThreads.insert(priorID) }
+                    if let id = fileStates[url]?.parseState.threadID { dirtyThreads.insert(id) }
+                }
+            }
             guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
                   attributes[.type] as? FileAttributeType == .typeRegular,
                   let size = (attributes[.size] as? NSNumber)?.uint64Value else {
@@ -284,7 +350,7 @@ public actor CodexRolloutTaskMonitor {
                     sources[id]?.remove(url)
                     if sources[id]?.isEmpty == true { sources[id] = nil }
                 }
-                cacheDirty = true
+                if cacheURL != nil { dirtyFiles.insert(url) }
                 trackedFileURLs.remove(url)
                 usageDirty = true
                 fileStates.removeValue(forKey: url)
@@ -292,14 +358,20 @@ public actor CodexRolloutTaskMonitor {
                 continue
             }
             missingFiles.remove(url)
-            let oldID = fileStates[url]?.parseState.threadID
+            if let previous = fileStates[url], previous.offset == size,
+               previous.inode != nil, previous.inode == (attributes[.systemFileNumber] as? NSNumber)?.uint64Value,
+               previous.modified == attributes[.modificationDate] as? Date {
+                needsStatus = false
+                continue
+            }
+            let oldID = priorID
             if let previous = fileStates[url], let inode = previous.inode,
                inode != (attributes[.systemFileNumber] as? NSNumber)?.uint64Value ||
                 (previous.offset == size && previous.modified != attributes[.modificationDate] as? Date) {
                 fileStates[url] = nil
                 pendingApprovals = pendingApprovals.filter { $0.value.fileURL != url }
                 usageDirty = true
-                cacheDirty = true
+                if cacheURL != nil { dirtyFiles.insert(url) }
             }
             if fileStates[url] == nil {
                 fileStates[url] = FileState(
@@ -341,6 +413,9 @@ public actor CodexRolloutTaskMonitor {
                 nextTrackedFileURLs.insert(file.url)
             }
         }
+        for url in trackedFileURLs.symmetricDifference(nextTrackedFileURLs) {
+            if let id = fileStates[url]?.parseState.threadID { dirtyThreads.insert(id) }
+        }
         trackedFileURLs = nextTrackedFileURLs
         nextFileDiscoveryAt = Date().addingTimeInterval(watcher == nil ? 10 : Self.fileDiscoveryInterval)
     }
@@ -349,7 +424,7 @@ public actor CodexRolloutTaskMonitor {
         guard var state = fileStates[url] else { return }
         if size < state.offset {
             pendingApprovals = pendingApprovals.filter { $0.value.fileURL != url }
-            cacheDirty = true
+            if cacheURL != nil { dirtyFiles.insert(url) }
             state.boundaryHash = nil
             state.offset = 0
             state.pendingData.removeAll()
@@ -392,12 +467,17 @@ public actor CodexRolloutTaskMonitor {
                     consumeLine(line, in: &state, fileURL: url, baseline: baseline)
                 }
             }
+            if !state.parseState.isTurnActive, let last = state.parseState.lastActivity,
+               Date().timeIntervalSince(last) > Self.recentFileGraceInterval {
+                state.parseState.currentTitle = "Codex 任务"
+                state.parseState.cwd = nil
+            }
             let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
             state.modified = attributes?[.modificationDate] as? Date
             state.inode = (attributes?[.systemFileNumber] as? NSNumber)?.uint64Value
             let completeOffset = state.offset - UInt64(state.pendingData.count)
             state.boundaryHash = try? boundaryHash(handle, at: completeOffset)
-            cacheDirty = true
+            if cacheURL != nil { dirtyFiles.insert(url) }
             fileStates[url] = state
         } catch {
             // A short read can advance the parser beyond the last validated boundary.
@@ -475,12 +555,18 @@ public actor CodexRolloutTaskMonitor {
     }
 
     private func publishStatus(force: Bool = false) {
-        var turns: [String: String] = [:]
-        var updated: [String: Date] = [:]
-        var byThreadID: [String: CodexTaskLiveState] = [:]
-        // Include inactive siblings so a newer completion suppresses stale active logs.
-        let ids = Set(trackedFileURLs.compactMap { fileStates[$0]?.parseState.threadID })
+        guard force || !dirtyThreads.isEmpty else { return }
+        var turns = lastThreadStatus.turnIDs
+        var updated = lastThreadStatus.updatedAt
+        var byThreadID = lastThreadStatus.byThreadID
+        let ids = force ? Set(trackedFileURLs.compactMap { fileStates[$0]?.parseState.threadID }) : dirtyThreads
+        dirtyThreads = []
         for id in ids {
+            turns[id] = nil
+            updated[id] = nil
+            byThreadID[id] = nil
+            guard sources[id]?.isDisjoint(with: trackedFileURLs) == false else { continue }
+            // A newer completion in an inactive sibling still wins.
             let winner = sources[id]?.compactMap { url -> (URL, CodexRolloutParseState)? in
                 guard let state = fileStates[url]?.parseState, !state.isSubagent else { return nil }
                 return (url, state)
@@ -534,7 +620,7 @@ public actor CodexRolloutTaskMonitor {
     private func publishLocalTodayTokenUsage(force: Bool = false) {
         guard force || usageDirty else { return }
         usageDirty = false
-        let total = fileStates.values.reduce(.zero) { $0 + $1.todayUsage }
+        let total = totalUsage
         guard force || total != lastLocalTodayUsage else { return }
         lastLocalTodayUsage = total
         localTokenUsageContinuation.yield(total)

@@ -238,6 +238,7 @@ private struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                AutomaticUpdateSettings()
                 if let updateMessage {
                     Text(updateMessage)
                         .font(.caption)
@@ -475,6 +476,7 @@ private struct SettingsView: View {
     }
 
     private func checkForUpdates() {
+        if AppUpdates.shared.available { AppUpdates.shared.check(); return }
         isCheckingUpdate = true
         updateMessage = "正在检查 GitHub Releases…"
         updateURL = nil

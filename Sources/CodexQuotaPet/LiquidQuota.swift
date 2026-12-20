@@ -44,6 +44,8 @@ final class WaterView: NSView {
     private var motionEnabled = false
     private var period: CGFloat = 0
     private var lastSize = CGSize.zero
+    private var crest: CGPath?
+    private var fill: CGPath?
     private var amplitude: CGFloat = -1
     private var previousTint: Color?
     private var previousDark: Bool?
@@ -53,6 +55,11 @@ final class WaterView: NSView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        ripple.keyTimes = [0, 0.06, 1]
+        ripple.duration = 1.5
+        ripple.timingFunctions = [CAMediaTimingFunction(name: .easeOut),
+                          CAMediaTimingFunction(name: .easeInEaseOut)]
+        drift.duration = 1.5
         wantsLayer = true
         layer?.addSublayer(container)
         container.masksToBounds = true
@@ -149,18 +156,25 @@ final class WaterView: NSView {
         // An extra wavelength on either side permits seamless translation in both directions.
         if resized || amplitude != amp {
             amplitude = amp
-            let path = CGMutablePath()
-            for i in -48...84 {
-                let x = CGFloat(i) * period / 32
-                let p = CGPoint(x: x, y: amp * sin(CGFloat(i) * .pi / 16))
-                if i == -48 { path.move(to: p) } else { path.addLine(to: p) }
+            // Equal vertex counts let Core Animation interpolate back to a flat surface.
+            func paths(_ height: CGFloat) -> (CGPath, CGPath) {
+                let path = CGMutablePath()
+                for i in -48...84 {
+                    let p = CGPoint(x: CGFloat(i) * period / 32, y: height * sin(CGFloat(i) * .pi / 16))
+                    if i == -48 { path.move(to: p) } else { path.addLine(to: p) }
+                }
+                let edge = path.copy()!
+                path.addLine(to: CGPoint(x: w * 2, y: h + 12))
+                path.addLine(to: CGPoint(x: -w * 1.5, y: h + 12))
+                path.closeSubpath()
+                return (edge, path)
             }
-            rim.path = path.copy()
-            path.addLine(to: CGPoint(x: w * 2, y: h + 12))
-            path.addLine(to: CGPoint(x: -w * 1.5, y: h + 12))
-            path.closeSubpath()
-            front.path = path
-            rear.path = path
+            (crest, fill) = paths(amp)
+            let flat = paths(0)
+            rim.path = flat.0
+            front.path = flat.1
+            rear.path = flat.1
+            for wave in [front, rear, rim] { wave.removeAnimation(forKey: "ripple") }
         }
         rim.strokeColor = NSColor.white.withAlphaComponent(0.95 * min(1, amp / 1.8)).cgColor
         for wave in [front, rear, rim] {
@@ -177,6 +191,21 @@ final class WaterView: NSView {
             }
         }
         refreshMotion()
+    }
+
+    // CALayer copies animations on add. Reuse the templates across impulses.
+    private let ripple = CAKeyframeAnimation(keyPath: "path")
+    private let drift = CABasicAnimation(keyPath: "position.x")
+    private let tiltAnimation = WaterView.spring("transform.rotation.z")
+    private let liftAnimation = WaterView.spring("transform.translation.y")
+
+    private static func spring(_ path: String) -> CAKeyframeAnimation {
+        let animation = CAKeyframeAnimation(keyPath: path)
+        animation.keyTimes = [0, 0.04, 0.21, 0.38, 0.55, 0.72, 0.88, 1]
+        animation.timingFunctions = [CAMediaTimingFunction(name: .easeOut)]
+            + Array(repeating: CAMediaTimingFunction(name: .easeInEaseOut), count: 6)
+        animation.duration = 1.5
+        return animation
     }
 
     // Leave enough time between impulses for the first peak to become visible.
@@ -196,20 +225,27 @@ final class WaterView: NSView {
         let dt = min(elapsed, 0.1)
         let tilt = 0.40 * tanh(dx / (dt * 440))
         let lift = 3.5 * tanh(dy / (dt * 420))
-        rebound(container, key: "tilt", path: "transform.rotation.z", target: tilt)
+        rebound(container, key: "tilt", animation: tiltAnimation, presentation: container.presentation(), target: tilt)
         for wave in [front, rear, rim] {
-            rebound(wave, key: "lift", path: "transform.translation.y", target: lift)
+            let presentation = wave.presentation()
+            if let rest = wave.path, let peak = (wave === rim ? crest : fill) {
+                ripple.values = [presentation?.path ?? rest, peak, rest]
+                wave.add(ripple, forKey: "ripple")
+                let offset = (presentation?.position.x ?? wave.position.x) - wave.position.x
+                let x = wave.position.x + offset.truncatingRemainder(dividingBy: period)
+                drift.fromValue = x
+                drift.toValue = x + (wave === rear ? period : -period) / 4
+                wave.add(drift, forKey: "drift")
+            }
+            rebound(wave, key: "lift", animation: liftAnimation, presentation: presentation, target: lift)
         }
     }
 
-    private func rebound(_ layer: CALayer, key: String, path: String, target: CGFloat) {
-        let current = (layer.presentation()?.value(forKeyPath: path) as? NSNumber)?.doubleValue ?? 0
-        let animation = CAKeyframeAnimation(keyPath: path)
+    private func rebound(_ layer: CALayer, key: String, animation: CAKeyframeAnimation,
+                         presentation: CALayer?, target: CGFloat) {
+        guard let path = animation.keyPath else { return }
+        let current = (presentation?.value(forKeyPath: path) as? NSNumber)?.doubleValue ?? 0
         animation.values = [current, target, -target * 0.68, target * 0.44, -target * 0.26, target * 0.13, -target * 0.05, 0]
-        animation.keyTimes = [0, 0.04, 0.21, 0.38, 0.55, 0.72, 0.88, 1]
-        animation.timingFunctions = [CAMediaTimingFunction(name: .easeOut)]
-            + Array(repeating: CAMediaTimingFunction(name: .easeInEaseOut), count: 6)
-        animation.duration = 1.5
         layer.add(animation, forKey: key)
     }
 
@@ -217,33 +253,11 @@ final class WaterView: NSView {
         let running = enabled && period > 0 && fraction > 0 && fraction < 1
             && window?.occlusionState.contains(.visible) == true && !ProcessInfo.processInfo.isLowPowerModeEnabled
         motionEnabled = running
-        if !running { container.removeAnimation(forKey: "tilt") }
+        guard !running else { return }
+        container.removeAnimation(forKey: "tilt")
         for wave in [front, rear, rim] {
-            guard running else {
-                wave.removeAnimation(forKey: "lift")
-                wave.removeAnimation(forKey: "drift")
-                if !enabled { wave.removeAnimation(forKey: "level") }
-                continue
-            }
-            if wave.animation(forKey: "drift") == nil {
-                let drift = CABasicAnimation(keyPath: "transform.translation.x")
-                drift.fromValue = 0
-                drift.toValue = wave === rear ? period : -period
-                drift.duration = 6
-                drift.repeatCount = .infinity
-                wave.add(drift, forKey: "drift")
-            }
-        }
-        if !running { glow.removeAnimation(forKey: "light") }
-        else if glow.animation(forKey: "light") == nil {
-            let light = CABasicAnimation(keyPath: "transform.translation.x")
-            light.fromValue = -6
-            light.toValue = 6
-            light.autoreverses = true
-            light.duration = 3
-            light.repeatCount = .infinity
-            light.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            glow.add(light, forKey: "light")
+            for key in ["lift", "ripple", "drift"] { wave.removeAnimation(forKey: key) }
+            if !enabled { wave.removeAnimation(forKey: "level") }
         }
     }
 }

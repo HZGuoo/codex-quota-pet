@@ -52,7 +52,7 @@ Codex Quota Pet 是开源 macOS 监控应用和可复用 Swift Package，用于�
 - 点击任务状态通知可直接打开 Codex 桌面应用中的对应会话；旧版 Codex 不支持会话路由时会自动退化为激活应用
 - 通知按任务和状态去重，启动时已有状态不会补发；可选择隐藏通知中的任务内容
 - 可选登录后自动运行
-- 可在设置中手动检查 GitHub 新版本
+- 从旧版首次升级到 0.3.2 需手动安装。之后可在设置中开启每日检查，确认后安装。Homebrew 用户建议保持关闭并使用 brew upgrade。
 - 提供 Swift Core API 和 `codex-observe` JSON、CSV 导出
 - 复用本机 Codex 登录，不读取或保存 token
 

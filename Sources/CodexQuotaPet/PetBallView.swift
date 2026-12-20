@@ -24,7 +24,15 @@ struct PetBallView: View {
             if expanded {
                 expandedCard
             } else {
-                compactBall
+                CompactContent(
+                    five: store.snapshot?.fiveHourWindow?.remainingPercent,
+                    week: store.snapshot?.weeklyWindow?.remainingPercent,
+                    stale: store.state.isStale, mode: store.settings.compactQuotaDisplayMode,
+                    visible: store.settings.showPet, tasks: store.taskStatus, dragging: dragging,
+                    dark: dark, solid: solid, reduced: reduced, content: { compactBall }
+                )
+                .equatable()
+                .help(petHelpText)
             }
         }
         .contentShape(Rectangle())
@@ -106,6 +114,30 @@ struct PetBallView: View {
     private var ink: Color { dark ? .white : Color(red: 0.01, green: 0.11, blue: 0.19) }
     private var glass: Color { AuroraStyle.surface(for: colorScheme) }
 
+    // Keep the tooltip current without rebuilding the liquid and ring for sync timestamps.
+    private struct CompactContent<Content: View>: View, Equatable {
+        let five: Int?
+        let week: Int?
+        let stale: Bool
+        let mode: CompactQuotaDisplayMode
+        let visible: Bool
+        let tasks: CodexTaskStatusSummary
+        let dragging: Bool
+        let dark: Bool
+        let solid: Bool
+        let reduced: Bool
+        let content: () -> Content
+
+        nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.five == rhs.five && lhs.week == rhs.week && lhs.stale == rhs.stale
+                && lhs.mode == rhs.mode && lhs.visible == rhs.visible && lhs.tasks == rhs.tasks
+                && lhs.dragging == rhs.dragging && lhs.dark == rhs.dark
+                && lhs.solid == rhs.solid && lhs.reduced == rhs.reduced
+        }
+
+        var body: some View { content() }
+    }
+
     private var compactBall: some View {
         let mode = store.settings.compactQuotaDisplayMode
         let five = store.snapshot?.fiveHourWindow
@@ -161,7 +193,6 @@ struct PetBallView: View {
         .clipShape(Circle())
         .scaleEffect(Self.compactSize.width / Self.designDiameter)
         .frame(width: Self.compactSize.width, height: Self.compactSize.height)
-        .help(petHelpText)
     }
 
     private func periodLabel(_ weekly: Bool, size: CGFloat) -> some View {

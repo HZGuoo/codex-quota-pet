@@ -5,6 +5,17 @@ import CodexQuotaPetCore
 
 final class PetPanel: NSPanel {
     var allowsKeyWindow = false
+    private(set) var pressOffset: NSPoint?
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown {
+            // Capture the grab point before SwiftUI crosses its drag threshold.
+            let point = convertPoint(toScreen: event.locationInWindow)
+            pressOffset = NSPoint(x: point.x - frame.minX, y: point.y - frame.minY)
+        }
+        super.sendEvent(event)
+        if event.type == .leftMouseUp { pressOffset = nil }
+    }
 
     override var canBecomeKey: Bool { allowsKeyWindow }
     override var canBecomeMain: Bool { false }
@@ -17,8 +28,7 @@ final class PetPanelController: NSObject, NSWindowDelegate {
     private var panel: PetPanel?
     private var hostingView: NSHostingView<PetBallView>?
     private var compactOriginBeforeExpansion: NSPoint?
-    private var dragStartPointer: NSPoint?
-    private var dragStartOrigin: NSPoint?
+    private var dragOffset: NSPoint?
     private var collapseOnFocusLoss = true
     private var cancellables: Set<AnyCancellable> = []
     private var screenObserver: Any?
@@ -104,28 +114,24 @@ final class PetPanelController: NSObject, NSWindowDelegate {
     private func drag() {
         guard let panel, !panel.ignoresMouseEvents else { return }
         let pointer = NSEvent.mouseLocation
-        guard let startPointer = dragStartPointer, let startOrigin = dragStartOrigin else {
-            dragStartPointer = pointer
-            dragStartOrigin = panel.frame.origin
-            return
-        }
-        // Use screen coordinates: SwiftUI local coordinates change as the window moves.
-        let origin = NSPoint(
-            x: startOrigin.x + pointer.x - startPointer.x,
-            y: startOrigin.y + pointer.y - startPointer.y
-        )
+        guard let offset = dragOffset ?? panel.pressOffset else { return }
+        dragOffset = offset
+        move(to: NSPoint(x: pointer.x - offset.x, y: pointer.y - offset.y), panel: panel)
         if compactOriginBeforeExpansion == nil {
             NotificationCenter.default.post(name: .quotaPetDragMoved, object: panel)
         }
-        move(to: origin, panel: panel)
     }
 
     private func finishDrag() {
-        guard dragStartOrigin != nil else { return }
-        dragStartPointer = nil
-        dragStartOrigin = nil
+        guard let offset = dragOffset else { return }
+        dragOffset = nil
         guard let panel else { return }
-        move(to: constrained(panel.frame).origin, panel: panel)
+        var frame = panel.frame
+        if let event = NSApp.currentEvent, event.type == .leftMouseUp, event.window === panel {
+            let point = panel.convertPoint(toScreen: event.locationInWindow)
+            frame.origin = NSPoint(x: point.x - offset.x, y: point.y - offset.y)
+        }
+        move(to: constrained(frame).origin, panel: panel)
         panel.saveFrame(usingName: "CodexQuotaPet.panelFrame")
     }
 

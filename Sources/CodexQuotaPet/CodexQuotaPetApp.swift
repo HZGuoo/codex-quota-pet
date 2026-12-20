@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake),
             name: NSWorkspace.didWakeNotification, object: nil)
         PetPanelController.shared.start(store: .shared)
+        AppUpdates.shared.start()
     }
 
     @objc private func didWake(_ notification: Notification) {

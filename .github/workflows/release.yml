@@ -42,7 +42,9 @@ jobs:
 
       - name: Select release signing mode
         id: signing
+        # With local Sparkle signing, release assets are published by the maintainer.
         env:
+          HAS_UPDATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY != '' }}
           APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
@@ -50,6 +52,7 @@ jobs:
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
         shell: zsh {0}
         run: |
+          echo "auto_publish=$HAS_UPDATE_KEY" >> "$GITHUB_OUTPUT"
           if [[ -n "$APPLE_CERTIFICATE_BASE64" && \
                 -n "$APPLE_CERTIFICATE_PASSWORD" && \
                 -n "$APPLE_API_KEY_BASE64" && \
@@ -98,7 +101,6 @@ jobs:
           APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
-          CODEX_QUOTA_BUILD_NUMBER: ${{ github.run_number }}
         shell: zsh {0}
         run: |
           api_key_path="$RUNNER_TEMP/AuthKey_$APPLE_API_KEY_ID.p8"
@@ -107,9 +109,13 @@ jobs:
 
       - name: Build unsigned fallback package
         if: steps.signing.outputs.enabled != 'true'
-        env:
-          CODEX_QUOTA_BUILD_NUMBER: ${{ github.run_number }}
         run: Scripts/package-release.sh
+
+      - name: Sign and verify Sparkle update
+        if: steps.signing.outputs.auto_publish == 'true'
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: zsh Scripts/appcast.sh
 
       - name: Prepare release notes
         env:
@@ -133,21 +139,25 @@ jobs:
           fi
 
       - name: Upload workflow artifact
+        if: steps.signing.outputs.auto_publish == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: CodexQuotaPet-${{ steps.version.outputs.version }}-macos-universal
           path: |
+            dist/appcast.xml
             dist/CodexQuotaPet-${{ steps.version.outputs.version }}-macos-universal.zip
             dist/CodexQuotaPet-${{ steps.version.outputs.version }}-macos-universal.zip.sha256
           if-no-files-found: error
 
       - name: Create GitHub release
+        if: steps.signing.outputs.auto_publish == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" \
             "dist/CodexQuotaPet-${{ steps.version.outputs.version }}-macos-universal.zip" \
             "dist/CodexQuotaPet-${{ steps.version.outputs.version }}-macos-universal.zip.sha256" \
+            dist/appcast.xml \
             --verify-tag \
             --latest \
             --title "Codex Quota Pet $GITHUB_REF_NAME" \

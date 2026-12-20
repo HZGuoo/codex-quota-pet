@@ -392,7 +392,7 @@ final class QuotaStore: ObservableObject {
             inventoryTask = Task { [weak self] in
                 while let self, !Task.isCancelled, generation == self.connectionGeneration {
                     let success = await self.refreshTaskInventory(generation)
-                    try? await Task.sleep(for: success ? Self.taskInventoryRefreshInterval : .seconds(60))
+                    try? await Task.sleep(for: success ? Self.taskInventoryRefreshInterval : .seconds(60), tolerance: .seconds(3))
                 }
             }
         }
@@ -407,7 +407,7 @@ final class QuotaStore: ObservableObject {
                         guard generation == self.connectionGeneration, !Task.isCancelled else { return }
                         self.tokens.markUnavailable()
                     }
-                    try? await Task.sleep(for: self.tokens.unavailable ? .seconds(60) : .seconds(600))
+                    try? await Task.sleep(for: self.tokens.unavailable ? .seconds(60) : .seconds(600), tolerance: .seconds(5))
                 }
             }
         }
@@ -637,7 +637,7 @@ final class QuotaStore: ObservableObject {
         let interval = settings.normalized.refreshIntervalSeconds
         pollingTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(interval))
+                try? await Task.sleep(for: .seconds(interval), tolerance: .seconds(1))
                 guard !Task.isCancelled else { return }
                 await self?.connectAndRefresh()
             }

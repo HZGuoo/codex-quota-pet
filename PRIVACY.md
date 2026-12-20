@@ -38,9 +38,10 @@ Quota and usage requests are made by the local Codex child process. When proxy
 mode is enabled, Codex receives the selected proxy environment. Connections to
 OpenAI remain subject to the service's own terms and privacy policy.
 
-When the user explicitly selects **Check for Updates**, the app sends a normal
-HTTPS request to the public GitHub Releases API and reads only the latest tag and
-release-page URL. The app does not check automatically in the background.
+Packaged builds use Sparkle to contact GitHub Releases over HTTPS manually
+or daily if enabled (off by default). Updates use system networking independently
+of Codex proxy settings. Installation requires confirmation. Development builds
+without Sparkle only check the GitHub API on request.
 
 ## Exports
 

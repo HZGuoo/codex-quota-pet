@@ -13,13 +13,9 @@ if [[ ! $TASK_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 1
 fi
 
-TASK_BUILD_NUMBER=${CODEX_QUOTA_BUILD_NUMBER:-}
-if [[ -z "$TASK_BUILD_NUMBER" ]]; then
-  TASK_BUILD_NUMBER=$(git -C "$PROJECT_DIR" rev-list --count HEAD 2>/dev/null || true)
-fi
-if [[ ! $TASK_BUILD_NUMBER =~ ^[1-9][0-9]*$ ]]; then
-  TASK_BUILD_NUMBER=1
-fi
+TASK_BUILD_NUMBER="$TASK_VERSION"
+zsh "$SCRIPT_DIR/sparkle.sh"
+SPARKLE="$PROJECT_DIR/.build/Sparkle-2.11.0"
 
 if [[ -n "${CODEX_QUOTA_SDKROOT:-}" ]]; then
   TASK_SDKROOT="$CODEX_QUOTA_SDKROOT"
@@ -50,6 +46,9 @@ for TASK_ARCH in arm64 x86_64; do
     --scratch-path "$TASK_SCRATCH" \
     --triple "$TASK_ARCH-apple-macosx13.0" \
     -c release \
+    -Xswiftc -DQUOTA_PACKAGED -Xswiftc -F -Xswiftc "$SPARKLE" \
+    -Xlinker -F -Xlinker "$SPARKLE" \
+    -Xlinker -rpath -Xlinker '@executable_path/../Frameworks' \
     --product CodexQuotaPet
 
   TASK_BIN_DIR=$(SDKROOT="$TASK_SDKROOT" \
@@ -70,6 +69,8 @@ if [[ -e "$APP_BUNDLE" ]]; then
   rm -rf "$APP_BUNDLE"
 fi
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
+mkdir -p "$APP_BUNDLE/Contents/Frameworks"
+ditto "$SPARKLE/Sparkle.framework" "$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"
 lipo -create "${ARCH_BINARIES[@]}" -output "$APP_BUNDLE/Contents/MacOS/CodexQuotaPet"
 lipo "$APP_BUNDLE/Contents/MacOS/CodexQuotaPet" -verify_arch arm64
 lipo "$APP_BUNDLE/Contents/MacOS/CodexQuotaPet" -verify_arch x86_64
