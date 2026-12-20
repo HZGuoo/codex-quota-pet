@@ -1,6 +1,6 @@
 cask "codex-quota-pet" do
-  version "0.3.1"
-  sha256 "e46102b618d6a976c02cce3ab98aab0ffca704b23601badf8d41d6283d5b684e"
+  version "0.3.2"
+  sha256 "2467c0eac866c79e359742915f34809c6962372f6ec5b3b95f2977a59a63ab07"
 
   url "https://github.com/HZGuoo/codex-quota-pet/releases/download/v#{version}/CodexQuotaPet-#{version}-macos-universal.zip"
   name "Codex Quota Pet"
